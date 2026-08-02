@@ -58,6 +58,7 @@ use crate::dom::clipboardevent::ClipboardEventType;
 use crate::dom::document::FireMouseEventType;
 use crate::dom::document::focus::FocusableArea;
 use crate::dom::event::{EventBubbles, EventCancelable, EventComposed, EventFlags};
+use crate::dom::execcommand::execcommands::DocumentExecCommandSupport;
 #[cfg(feature = "gamepad")]
 use crate::dom::gamepad::gamepad::{Gamepad, contains_user_gesture};
 #[cfg(feature = "gamepad")]
@@ -1588,20 +1589,36 @@ impl DocumentEventHandler {
             return Default::default();
         };
 
-        let cancelable = composition_event.state == keyboard_types::CompositionState::Start;
+        let state = composition_event.state;
+        let data = DOMString::from(composition_event.data);
+        let cancelable = state == keyboard_types::CompositionState::Start;
         let event = CompositionEvent::new(
             cx,
             &self.window,
-            composition_event.state.event_type().into(),
+            state.event_type().into(),
             true,
             cancelable,
             Some(&self.window),
             0,
-            DOMString::from(composition_event.data),
+            data.clone(),
         );
 
         let event = event.upcast::<Event>();
         event.fire(cx, focused_element.upcast());
+
+        // Native form controls handle committed composition text in their own
+        // default event handlers. Editing hosts do not have a specialized
+        // element handler, so perform their default insertion through the
+        // existing editing command implementation.
+        if state == keyboard_types::CompositionState::End &&
+            focused_element
+                .upcast::<Node>()
+                .editing_host_of()
+                .is_some()
+        {
+            document.exec_command_for_command_id(cx, "insertText".into(), data);
+        }
+
         event.flags().into()
     }
 
@@ -2180,6 +2197,10 @@ impl DocumentEventHandler {
             return;
         }
 
+        if self.maybe_handle_contenteditable_key(cx, node, event) {
+            return;
+        }
+
         let mut is_space = false;
         let scroll = match event.key() {
             Key::Named(NamedKey::ArrowDown) => KeyboardScroll::Down,
@@ -2218,6 +2239,41 @@ impl DocumentEventHandler {
         }
 
         self.do_keyboard_scroll(cx, scroll);
+    }
+
+    fn maybe_handle_contenteditable_key(
+        &self,
+        cx: &mut JSContext,
+        node: &Node,
+        event: &KeyboardEvent,
+    ) -> bool {
+        if node.editing_host_of().is_none() {
+            return false;
+        }
+
+        let mut modifiers = event.modifiers();
+        modifiers.remove(Modifiers::SHIFT);
+        let (command, value) = match event.key() {
+            Key::Character(value) if modifiers.is_empty() => {
+                ("insertText", DOMString::from(value))
+            },
+            Key::Named(NamedKey::Enter) if modifiers.is_empty() => {
+                ("insertParagraph", DOMString::new())
+            },
+            Key::Named(NamedKey::Backspace) if modifiers.is_empty() => {
+                ("delete", DOMString::new())
+            },
+            Key::Named(NamedKey::Delete) if modifiers.is_empty() => {
+                ("forwardDelete", DOMString::new())
+            },
+            _ => return false,
+        };
+
+        self.window.Document().exec_command_for_command_id(
+            cx,
+            command.into(),
+            value,
+        )
     }
 
     pub(crate) fn do_keyboard_scroll(&self, cx: &mut JSContext, scroll: KeyboardScroll) {
