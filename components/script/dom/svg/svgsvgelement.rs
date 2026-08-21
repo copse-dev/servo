@@ -94,6 +94,7 @@ impl SVGSVGElement {
             return;
         }
 
+        self.stamp_style_flattening_ids(cx, &cloned_node);
         self.process_use_elements(cx, &cloned_node);
 
         let Ok(xml_source) = cloned_node.xml_serialize(TraversalScope::IncludeNode) else {
@@ -108,6 +109,27 @@ impl SVGSVGElement {
             Ok(url) => *self.cached_serialized_data_url.borrow_mut() = Some(Ok(url)),
             Err(error) => error!("Unable to parse serialized SVG data url: {error}"),
         };
+    }
+
+    /// Stamps every element in the cloned subtree with a
+    /// `data-servo-style-id` attribute recording its preorder position.
+    /// Layout walks the original subtree in the same order and generates a
+    /// stylesheet of computed styles keyed by these ids, so the rasterizer
+    /// (which parses the serialization with no CSS context) can honor
+    /// selector-driven styling. The ids depend only on subtree structure,
+    /// never on styles, so the cached serialization stays valid across
+    /// restyles. This must run before `<use>` expansion to keep the
+    /// preorder aligned with the original subtree; expanded `<use>` content
+    /// is intentionally left unstamped.
+    fn stamp_style_flattening_ids(&self, cx: &mut JSContext, root_node: &Node) {
+        let style_id_name = LocalName::from("data-servo-style-id");
+        let mut index: u32 = 0;
+        for node in root_node.traverse_preorder(ShadowIncluding::No) {
+            if let Some(element) = node.downcast::<Element>() {
+                element.set_attribute(cx, &style_id_name, AttrValue::String(index.to_string()));
+                index += 1;
+            }
+        }
     }
 
     fn process_use_elements(&self, cx: &mut JSContext, root_node: &Node) {

@@ -226,6 +226,22 @@ pub(crate) fn compute_damage_and_rebuild_box_tree_below_dirty_root<'dom>(
         layout_roots,
     );
 
+    // An `<svg>` element renders as a rasterization of its serialized subtree
+    // resolved against the subtree's computed styles (see
+    // `ReplacedContents::svg_kind_size`). Its descendants have no boxes, so a
+    // restyle inside the subtree — or of the `<svg>`'s own inherited inputs
+    // like `color` — surfaces only as repaint-level damage that would leave a
+    // stale rasterization on screen. Escalate any damage at the `<svg>`
+    // boundary to a box rebuild so the rasterization inputs are recomputed.
+    if !(damage_set.on_element | damage_set.from_children).is_empty() &&
+        node.type_id() ==
+            Some(layout_api::LayoutNodeType::Element(
+                layout_api::LayoutElementType::SVGSVGElement,
+            ))
+    {
+        damage_set.on_element.insert(LayoutDamage::BoxDamage);
+    }
+
     // Apply the calculated damage to this element (perhaps triggering box tree layout),
     // and propagate resulting damage to ancestors.
     damage_set.apply_damage(layout_context, layout_roots)

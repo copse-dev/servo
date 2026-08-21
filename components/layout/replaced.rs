@@ -301,16 +301,22 @@ impl ReplacedContents {
         let cached_image = svg_source.and_then(|svg_source| {
             // The serialized copy is rasterized with no CSS context, so
             // `currentColor` inside it would resolve to black instead of the
-            // element's computed `color`. Carry that color into the document
-            // as a root attribute (which the rasterizer honors); the rewritten
-            // URL also becomes the cache key, so the same markup rasterizes
-            // once per resolved color.
+            // element's computed `color`, and selector-driven styling (class
+            // rules for `fill`/`stroke`/…) would be lost entirely. Carry the
+            // computed `color` into the document as a root attribute and the
+            // subtree's computed SVG paint properties as a generated
+            // stylesheet keyed by the `data-servo-style-id` attributes that
+            // serialization stamped; the rewritten URL also becomes the cache
+            // key, so the same markup rasterizes once per resolved style
+            // state and restyles re-rasterize naturally.
             let color = node
                 .style(&context.style_context)
                 .clone_color()
                 .to_css_string();
+            let flattened_rules = collect_flattened_svg_style_rules(node);
             let svg_source =
-                inject_computed_color_into_svg_source(&svg_source, &color).unwrap_or(svg_source);
+                inject_computed_styles_into_svg_source(&svg_source, &color, &flattened_rules)
+                    .unwrap_or(svg_source);
             context
                 .image_resolver
                 .get_cached_image_for_url(
@@ -808,11 +814,180 @@ fn try_to_parse_image_data_url(string: &str) -> Option<Url> {
     Url::parse(string).ok()
 }
 
+/// Generates a stylesheet flattening each subtree element's computed SVG
+/// paint properties into rules keyed by the `data-servo-style-id` attributes
+/// that `SVGSVGElement` serialization stamped, walking the DOM subtree in the
+/// same preorder. Declarations are `!important` so they take precedence over
+/// presentation attributes and inline `style` in the serialized markup —
+/// computed values already reflect the full cascade. Elements the style
+/// system skipped (e.g. inside a `display: none` subtree) contribute no rule.
+fn collect_flattened_svg_style_rules(node: ServoLayoutNode<'_>) -> String {
+    fn visit(node: ServoLayoutNode<'_>, index: &mut u32, rules: &mut String) {
+        if node.as_element().is_none() {
+            return;
+        }
+        let id = *index;
+        *index += 1;
+        if let Some(style) = node
+            .as_element()
+            .and_then(|element| element.style_data())
+            .map(|style_data| style_data.element_data.borrow())
+            .and_then(|data| data.styles.get_primary().cloned())
+        {
+            append_flattened_svg_style_rule(id, &style, id == 0, rules);
+        }
+        for child in node.dom_children() {
+            visit(child, index, rules);
+        }
+    }
+
+    let mut rules = String::new();
+    let mut index = 0;
+    visit(node, &mut index, &mut rules);
+    rules
+}
+
+fn append_flattened_svg_style_rule(
+    id: u32,
+    style: &ComputedValues,
+    is_root: bool,
+    rules: &mut String,
+) {
+    use std::fmt::Write as _;
+
+    let mut declarations = String::new();
+    let mut push = |name: &str, value: String| {
+        let _ = write!(declarations, "{name}:{value}!important;");
+    };
+
+    // Resolve `currentcolor` here rather than relying on the rasterizer:
+    // svgtypes parses the keyword case-sensitively as `currentColor`, so
+    // stylo's lowercase computed serialization would fail to parse, and the
+    // computed `color` is on hand anyway.
+    let color = style.clone_color().to_css_string();
+    let resolve_current_color = |paint_css: String| {
+        if paint_css == "currentcolor" {
+            color.clone()
+        } else {
+            paint_css
+        }
+    };
+
+    // Computed url() values are absolutized against the document base, but
+    // the rasterizer resolves paint-server references only as local
+    // fragments (`url(#id)`) within the serialized document — reduce them
+    // back to their fragment.
+    let relativize_paint_server = |paint_css: String| {
+        let Some(start) = paint_css.find("url(") else {
+            return paint_css;
+        };
+        let Some(relative_end) = paint_css[start..].find(')') else {
+            return paint_css;
+        };
+        let end = start + relative_end;
+        let inner = paint_css[start + 4..end].trim_matches(['"', '\'']);
+        let Some(hash) = inner.rfind('#') else {
+            return paint_css;
+        };
+        let fragment = &inner[hash..];
+        if fragment.len() <= 1 {
+            return paint_css;
+        }
+        format!(
+            "{}url({}){}",
+            &paint_css[..start],
+            fragment,
+            &paint_css[end + 1..]
+        )
+    };
+    let flatten_paint =
+        |paint_css: String| relativize_paint_server(resolve_current_color(paint_css));
+
+    let svg = style.get_inherited_svg();
+    push("fill", flatten_paint(svg.fill.to_css_string()));
+    push("fill-opacity", svg.fill_opacity.to_css_string());
+    push("fill-rule", svg.fill_rule.to_css_string());
+    push("stroke", flatten_paint(svg.stroke.to_css_string()));
+    push("stroke-width", svg.stroke_width.to_css_string());
+    push("stroke-linecap", svg.stroke_linecap.to_css_string());
+    push("stroke-linejoin", svg.stroke_linejoin.to_css_string());
+    push("stroke-miterlimit", svg.stroke_miterlimit.to_css_string());
+    push("stroke-dasharray", svg.stroke_dasharray.to_css_string());
+    push("stroke-dashoffset", svg.stroke_dashoffset.to_css_string());
+    push("stroke-opacity", svg.stroke_opacity.to_css_string());
+    push("color", color.clone());
+    push(
+        "visibility",
+        style.get_inherited_box().visibility.to_css_string(),
+    );
+    // Text styling: without these the rasterizer falls back to its default
+    // font family, and if that family is absent from the system the whole
+    // text span is dropped rather than substituted. Computed `font-size` is
+    // already absolute, so em/rem-based sizes arrive resolved.
+    let font = style.get_font();
+    push("font-family", font.font_family.to_css_string());
+    push("font-size", font.font_size.to_css_string());
+    push("font-weight", font.font_weight.to_css_string());
+    push("font-style", font.font_style.to_css_string());
+    // The root `<svg>` generates a real box, so Servo applies its `opacity`
+    // and `transform` natively during painting — flattening them into the
+    // rasterization as well would apply them twice. Boxless descendants get
+    // both here, with `transform` converted to the unitless `matrix()` form
+    // (svgtypes rejects CSS functional forms with units, and non-matrix 2D
+    // transforms all reduce to one); transforms needing a reference box
+    // (percentages) or a third dimension are skipped. `transform-origin` is
+    // not carried over — SVG's attribute semantics (origin at 0 0) apply.
+    if !is_root {
+        push("opacity", style.get_effects().opacity.to_string());
+
+        let transform = &style.get_box().transform;
+        if !transform.0.is_empty() &&
+            let Ok((matrix, is_3d)) = transform.to_transform_3d_matrix(None) &&
+            !is_3d
+        {
+            push(
+                "transform",
+                format!(
+                    "matrix({}, {}, {}, {}, {}, {})",
+                    matrix.m11, matrix.m12, matrix.m21, matrix.m22, matrix.m41, matrix.m42
+                ),
+            );
+        }
+    }
+    // `display` is deliberately not flattened: Servo computes `display: none`
+    // for elements inside a replaced `<svg>` subtree (they generate no boxes),
+    // which says nothing about author intent — emitting it would hide every
+    // shape. CSS-driven `display: none` on SVG descendants therefore still
+    // isn't honored by rasterization; `visibility: hidden` is.
+
+    let _ = write!(rules, "[data-servo-style-id=\"{id}\"]{{{declarations}}}");
+}
+
+/// Escapes text for embedding in XML character data, so CSS values that
+/// happen to contain markup-significant characters can't derail parsing.
+fn escape_xml_text(text: &str) -> String {
+    let mut escaped = String::with_capacity(text.len());
+    for character in text.chars() {
+        match character {
+            '&' => escaped.push_str("&amp;"),
+            '<' => escaped.push_str("&lt;"),
+            '>' => escaped.push_str("&gt;"),
+            _ => escaped.push(character),
+        }
+    }
+    escaped
+}
+
 /// Rewrites a serialized inline-SVG data URL so its root carries the
-/// element's computed CSS `color` as a presentation attribute, unless the
-/// markup already declares one. Returns `None` (leaving the source untouched)
-/// for anything unexpected.
-fn inject_computed_color_into_svg_source(source: &ServoUrl, color_css: &str) -> Option<ServoUrl> {
+/// element's computed CSS `color` as a presentation attribute (unless the
+/// markup already declares one) and, when `flattened_rules` is non-empty, a
+/// `<style>` child carrying the subtree's flattened computed styles. Returns
+/// `None` (leaving the source untouched) for anything unexpected.
+fn inject_computed_styles_into_svg_source(
+    source: &ServoUrl,
+    color_css: &str,
+    flattened_rules: &str,
+) -> Option<ServoUrl> {
     use base64::Engine as _;
 
     let base64_payload = source
@@ -835,6 +1010,7 @@ fn inject_computed_color_into_svg_source(source: &ServoUrl, color_css: &str) -> 
     }
     let tag_end = tag_start + xml[tag_start..].find('>')?;
     let open_tag = &xml[tag_start..tag_end];
+    let root_is_self_closing = open_tag.ends_with('/');
 
     // A `color` attribute already present on the root wins. The whitespace
     // check keeps `stop-color=` and friends from matching.
@@ -844,17 +1020,31 @@ fn inject_computed_color_into_svg_source(source: &ServoUrl, color_css: &str) -> 
             .next_back()
             .is_some_and(|preceding| preceding.is_ascii_whitespace())
     });
-    if has_color_attribute {
+
+    let inject_color = !has_color_attribute &&
+        // Attribute values are CSS color serializations like `rgb(1, 2, 3)`;
+        // refuse anything that could break out of the quoted attribute.
+        !color_css.contains(['"', '<', '>', '&']);
+
+    // A self-closing root has no children to style (and nowhere to put the
+    // stylesheet); the root `<svg>` container itself paints nothing.
+    let inject_rules = !flattened_rules.is_empty() && !root_is_self_closing;
+
+    if !inject_color && !inject_rules {
         return None;
     }
 
-    // Attribute values are CSS color serializations like `rgb(1, 2, 3)`;
-    // refuse anything that could break out of the quoted attribute.
-    if color_css.contains(['"', '<', '>', '&']) {
-        return None;
+    // Insert at the later position first so the earlier one stays valid.
+    if inject_rules {
+        xml.insert_str(
+            tag_end + 1,
+            &format!("<style>{}</style>", escape_xml_text(flattened_rules)),
+        );
+    }
+    if inject_color {
+        xml.insert_str(after_name, &format!(" color=\"{color_css}\""));
     }
 
-    xml.insert_str(after_name, &format!(" color=\"{color_css}\""));
     let reencoded = base64::engine::general_purpose::STANDARD.encode(xml);
     ServoUrl::parse(&format!("data:image/svg+xml;base64,{reencoded}")).ok()
 }
