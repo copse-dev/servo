@@ -17,6 +17,7 @@ use servo_arc::Arc as ServoArc;
 use servo_base::id::{BrowsingContextId, PipelineId};
 use servo_url::ServoUrl;
 use style::Zero;
+use style_traits::ToCss;
 use style::attr::AttrValue;
 use style::computed_values::object_fit::T as ObjectFit;
 use style::context::TreeCountingCaches;
@@ -298,6 +299,18 @@ impl ReplacedContents {
         };
 
         let cached_image = svg_source.and_then(|svg_source| {
+            // The serialized copy is rasterized with no CSS context, so
+            // `currentColor` inside it would resolve to black instead of the
+            // element's computed `color`. Carry that color into the document
+            // as a root attribute (which the rasterizer honors); the rewritten
+            // URL also becomes the cache key, so the same markup rasterizes
+            // once per resolved color.
+            let color = node
+                .style(&context.style_context)
+                .clone_color()
+                .to_css_string();
+            let svg_source =
+                inject_computed_color_into_svg_source(&svg_source, &color).unwrap_or(svg_source);
             context
                 .image_resolver
                 .get_cached_image_for_url(
@@ -793,4 +806,55 @@ fn try_to_parse_image_data_url(string: &str) -> Option<Url> {
     }
 
     Url::parse(string).ok()
+}
+
+/// Rewrites a serialized inline-SVG data URL so its root carries the
+/// element's computed CSS `color` as a presentation attribute, unless the
+/// markup already declares one. Returns `None` (leaving the source untouched)
+/// for anything unexpected.
+fn inject_computed_color_into_svg_source(source: &ServoUrl, color_css: &str) -> Option<ServoUrl> {
+    use base64::Engine as _;
+
+    let base64_payload = source
+        .as_str()
+        .strip_prefix("data:image/svg+xml;base64,")?;
+    let decoded = base64::engine::general_purpose::STANDARD
+        .decode(base64_payload)
+        .ok()?;
+    let mut xml = String::from_utf8(decoded).ok()?;
+
+    let tag_start = xml.find("<svg")?;
+    // Require a real `<svg` tag boundary, not e.g. `<svgfoo`.
+    let after_name = tag_start + "<svg".len();
+    if !xml[after_name..]
+        .chars()
+        .next()
+        .is_some_and(|next| next.is_ascii_whitespace() || next == '>' || next == '/')
+    {
+        return None;
+    }
+    let tag_end = tag_start + xml[tag_start..].find('>')?;
+    let open_tag = &xml[tag_start..tag_end];
+
+    // A `color` attribute already present on the root wins. The whitespace
+    // check keeps `stop-color=` and friends from matching.
+    let has_color_attribute = open_tag.match_indices("color=").any(|(index, _)| {
+        open_tag[..index]
+            .chars()
+            .next_back()
+            .is_some_and(|preceding| preceding.is_ascii_whitespace())
+    });
+    if has_color_attribute {
+        return None;
+    }
+
+    // Attribute values are CSS color serializations like `rgb(1, 2, 3)`;
+    // refuse anything that could break out of the quoted attribute.
+    if color_css.contains(['"', '<', '>', '&']) {
+        return None;
+    }
+
+    xml.insert_str(after_name, &format!(" color=\"{color_css}\""));
+    let reencoded = base64::engine::general_purpose::STANDARD.encode(xml);
+    ServoUrl::parse(&format!("data:image/svg+xml;base64,{reencoded}")).ok()
 }
