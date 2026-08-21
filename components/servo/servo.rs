@@ -946,6 +946,14 @@ impl Servo {
         // layout, as well as the navigation context.
         let mut protocols = ProtocolRegistry::with_internal_protocols();
         protocols.merge(builder.protocol_registry);
+        // Let script's secure-context computation (GlobalScope::is_secure_context,
+        // which reaches ServoUrl::is_potentially_trustworthy) see the same
+        // embedder security declarations the fetch layer honors - without this,
+        // [SecureContext] APIs are absent on custom-protocol pages even when the
+        // handler is registered with is_secure().
+        for scheme in protocols.secure_schemes() {
+            servo_url::register_secure_scheme(scheme);
+        }
 
         // The `Paint` coordinates with the client window to create the final
         // rendered page and display it somewhere.

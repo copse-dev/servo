@@ -158,6 +158,17 @@ impl ProtocolRegistry {
             .is_some_and(|handler| handler.is_secure())
     }
 
+    /// Schemes whose handlers declared themselves secure-context capable
+    /// ([`ProtocolHandler::is_secure`]). The embedding layer feeds these to
+    /// `servo_url::register_secure_scheme` so script's secure-context
+    /// computation agrees with the fetch layer.
+    pub fn secure_schemes(&self) -> impl Iterator<Item = &str> {
+        self.handlers
+            .iter()
+            .filter(|(_, handler)| handler.is_secure())
+            .map(|(scheme, _)| scheme.as_str())
+    }
+
     pub fn privileged_urls(&self) -> Vec<ServoUrl> {
         self.handlers
             .iter()

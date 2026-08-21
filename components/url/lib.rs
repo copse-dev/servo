@@ -13,6 +13,7 @@ use std::collections::hash_map::DefaultHasher;
 use std::fmt;
 use std::hash::Hasher;
 use std::net::IpAddr;
+use std::sync::RwLock;
 use std::ops::{Index, Range, RangeFrom, RangeFull, RangeTo};
 use std::path::Path;
 use std::str::FromStr;
@@ -24,6 +25,33 @@ pub use url::Host;
 use url::{Position, Url};
 
 pub use crate::origin::{ImmutableOrigin, MutableOrigin, OpaqueOrigin, OriginSnapshot};
+
+/// Custom schemes the embedder registered as secure-context capable
+/// (`ProtocolHandler::is_secure()`). Non-special schemes get opaque origins,
+/// which the webappsec "is origin potentially trustworthy?" algorithm can
+/// never bless - so the embedder's declaration has to be consulted at the URL
+/// level. Populated once by the embedding layer at startup.
+static EMBEDDER_SECURE_SCHEMES: RwLock<Vec<String>> = RwLock::new(Vec::new());
+
+/// Registers a scheme whose URLs should be treated as potentially trustworthy
+/// (secure-context capable). Called by the embedding layer for each custom
+/// protocol handler registered with `is_secure()`.
+pub fn register_secure_scheme(scheme: &str) {
+    let mut schemes = EMBEDDER_SECURE_SCHEMES
+        .write()
+        .expect("secure scheme registry poisoned");
+    if !schemes.iter().any(|registered| registered == scheme) {
+        schemes.push(scheme.to_owned());
+    }
+}
+
+fn is_embedder_secure_scheme(scheme: &str) -> bool {
+    EMBEDDER_SECURE_SCHEMES
+        .read()
+        .expect("secure scheme registry poisoned")
+        .iter()
+        .any(|registered| registered == scheme)
+}
 
 const DATA_URL_DISPLAY_LENGTH: usize = 40;
 
@@ -242,6 +270,15 @@ impl ServoUrl {
 
         // Step 2. If url’s scheme is "data", return "Potentially Trustworthy".
         if self.scheme() == "data" {
+            return true;
+        }
+
+        // Custom protocols the embedder registered as secure
+        // (`ProtocolHandler::is_secure()`): their non-special schemes yield
+        // opaque origins, which step 3 can never bless, so honor the
+        // embedder's declaration here. This is what makes [SecureContext]
+        // APIs reachable on embedder-served pages (e.g. tauri://).
+        if is_embedder_secure_scheme(self.scheme()) {
             return true;
         }
 
