@@ -457,17 +457,17 @@ impl ModuleTree {
                 evaluation_promise.set(eval_result.to_object());
             }
 
-            let throw_result = ThrowOnModuleEvaluationFailure(
+            let report_result = ThrowOnModuleEvaluationFailure(
                 cx,
                 evaluation_promise.handle(),
-                ModuleErrorBehaviour::ThrowModuleErrorsSync,
+                ModuleErrorBehaviour::ReportModuleErrorsAsync,
             );
-            if !throw_result {
-                warn!("fail to evaluate module");
+            if !report_result {
+                warn!("failed to install module evaluation error reporting");
 
                 Err(RethrowError::from_pending_exception(cx))
             } else {
-                debug!("module evaluated successfully");
+                debug!("module evaluation started successfully");
                 Ok(())
             }
         }

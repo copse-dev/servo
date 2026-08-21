@@ -598717,6 +598717,30 @@
       "throw.js": [
        "3d876d43d930d281c1d6aa595e527497b622e80b",
        []
+      ],
+      "top-level-await-dynamic-import-worker.js": [
+       "539e11513a866bca67b61477d396bbf7a24a749c",
+       []
+      ],
+      "top-level-await-dynamic-import.js": [
+       "18c9b55806aaef71faa8511d212ccb3600d1ff11",
+       []
+      ],
+      "top-level-await-message-worker.js": [
+       "cf66a51636a175b0d35d606b8b4244b5969366ec",
+       []
+      ],
+      "top-level-await-rejection-worker.js": [
+       "4c39c8830a2cee4cc2c01f923c1464ae124aa98b",
+       []
+      ],
+      "top-level-await-static-import-worker.js": [
+       "f1c4e9bb7ff2e67dbdd05fc33ba2e27c20c17a40",
+       []
+      ],
+      "top-level-await-static-import.js": [
+       "7e2f2b676c71e31eb0e368c3e93fecec99a017f1",
+       []
       ]
      },
      "shared-worker-options-credentials.html.headers": [
@@ -1462643,6 +1462667,13 @@
      ],
      "dedicated-worker-parse-error-failure.html": [
       "343bfe289f30c27509118741ace57db19b6b270f",
+      [
+       null,
+       {}
+      ]
+     ],
+     "dedicated-worker-top-level-await.html": [
+      "96d617b7f32cbc84813e055d0d3763516d968de7",
       [
        null,
        {}
