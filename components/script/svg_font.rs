@@ -76,35 +76,52 @@ fn convert_font_family(family: &FontFamily) -> SingleFontFamily {
     }
 }
 
+impl SvgFontResolver {
+    fn resolve_single_family(
+        &self,
+        font_descriptor: &FontDescriptor,
+        family: SingleFontFamily,
+        database: &mut Arc<fontdb::Database>,
+    ) -> Option<fontdb::ID> {
+        let family_descriptor = FontFamilyDescriptor::new(family, FontSearchScope::Any);
+        let font_template = self
+            .context
+            .matching_templates(font_descriptor, &family_descriptor)
+            .into_iter()
+            .next()?;
+        let font = self.context.font(font_template, font_descriptor)?;
+        let data_and_index = font.font_data_and_index().ok()?;
+        let ids = Arc::make_mut(database).load_font_source(fontdb::Source::Binary(Arc::new(
+            data_and_index.data.clone(),
+        )));
+        ids.get(data_and_index.index as usize).copied()
+    }
+}
+
 impl FontResolver for SvgFontResolver {
     fn resolve(&self, font: &Font, database: &mut Arc<fontdb::Database>) -> Option<fontdb::ID> {
         let font_descriptor = convert_font_descriptor(font);
 
         for family in font.families() {
-            let family_descriptor =
-                FontFamilyDescriptor::new(convert_font_family(family), FontSearchScope::Any);
-            let Some(font_template) = self
-                .context
-                .matching_templates(&font_descriptor, &family_descriptor)
-                .into_iter()
-                .next()
-            else {
-                continue;
-            };
-            let Some(font) = self.context.font(font_template, &font_descriptor) else {
-                continue;
-            };
-            let Ok(data_and_index) = font.font_data_and_index() else {
-                continue;
-            };
-            let ids = Arc::make_mut(database).load_font_source(fontdb::Source::Binary(Arc::new(
-                data_and_index.data.clone(),
-            )));
-            if let Some(id) = ids.get(data_and_index.index as usize).copied() {
+            if let Some(id) = self.resolve_single_family(
+                &font_descriptor,
+                convert_font_family(family),
+                database,
+            ) {
                 return Some(id);
             }
         }
 
-        None
+        // No requested family resolved. Fall back to the generic sans-serif
+        // rather than returning `None`: the rasterizer only substitutes
+        // fonts per-glyph once a base font resolves, so `None` here drops
+        // the whole text span. This matters in particular for markup with
+        // no font-family at all, which reaches us as the rasterizer's
+        // default family ("Times New Roman") — absent on many systems.
+        self.resolve_single_family(
+            &font_descriptor,
+            SingleFontFamily::Generic(GenericFontFamily::SansSerif),
+            database,
+        )
     }
 }
