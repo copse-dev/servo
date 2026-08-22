@@ -25,6 +25,7 @@
 use euclid::default::{Size2D, Transform2D};
 use servo_config::pref;
 
+pub(crate) mod foreign;
 pub(crate) mod geometry;
 pub(crate) mod hittest;
 pub(crate) mod integration;
@@ -181,10 +182,3 @@ mod test {
     }
 }
 
-/// A natively painted `<svg>`: the scene in user space, plus the viewport that
-/// maps it onto the element's content box.
-#[derive(Debug)]
-pub(crate) struct NativeSVG {
-    pub tree: scene::SVGTree,
-    pub viewport: SVGViewport,
-}

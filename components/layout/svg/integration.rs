@@ -18,11 +18,31 @@ use webrender_api::units::DeviceIntSize;
 
 use web_atoms::{LocalName, local_name, ns};
 
-use super::{NativeSVG, SVGViewport, native_svg_enabled, tree};
+use super::{SVGViewport, native_svg_enabled, tree};
 use crate::context::LayoutContext;
 use crate::fragment_tree::{BaseFragment, Fragment, ImageFragment};
 use crate::geom::PhysicalRect;
 use crate::replaced::NaturalSizes;
+
+/// A natively painted `<svg>`: the scene in user space, plus the viewport that
+/// maps it onto the element's content box.
+pub(crate) struct NativeSVG {
+    pub tree: super::scene::SVGTree,
+    pub viewport: SVGViewport,
+    /// `<foreignObject>` content, laid out through the normal box tree rather
+    /// than painted into the SVG scene. See [`super::foreign`].
+    pub foreign_objects: Vec<super::foreign::ForeignObject>,
+}
+
+impl std::fmt::Debug for NativeSVG {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("NativeSVG")
+            .field("viewport", &self.viewport)
+            .field("foreign_objects", &self.foreign_objects.len())
+            .finish()
+    }
+}
 
 /// Builds the native scene for an `<svg>`, or `None` when the pref is off.
 ///
@@ -35,7 +55,7 @@ pub(crate) fn build_native(
     node: ServoLayoutNode<'_>,
     viewport: SVGViewport,
     natural_size: &NaturalSizes,
-    font_context: &fonts::FontContext,
+    layout_context: &LayoutContext,
 ) -> Option<Arc<NativeSVG>> {
     native_svg_enabled().then(|| {
         let user_space = match viewport.view_box {
@@ -45,9 +65,16 @@ pub(crate) fn build_native(
                 natural_size.height.map_or(0., |height| height.to_f32_px() as f64),
             ),
         };
+        let basis = super::paint::PercentageBasis::for_viewport(user_space.0, user_space.1);
         Arc::new(NativeSVG {
-            tree: tree::build(node, user_space, font_context),
+            tree: tree::build(node, user_space, &layout_context.font_context),
             viewport,
+            foreign_objects: super::foreign::collect(
+                node,
+                layout_context,
+                basis,
+                Default::default(),
+            ),
         })
     })
 }
@@ -70,9 +97,6 @@ pub(crate) fn make_fragments(
         return vec![];
     };
     let rect = base.rect();
-    if native.tree.is_empty() {
-        return vec![];
-    }
 
     let device_pixel_ratio = layout_context.style_context.device_pixel_ratio().0;
     let device_size = DeviceIntSize::new(
@@ -97,25 +121,135 @@ pub(crate) fn make_fragments(
             viewport_transform.m32 as f64,
         ]);
 
+    // The painted scene and the foreign content are independent: an SVG whose
+    // only child is a `<foreignObject>` has an empty scene and must still lay
+    // its foreign content out, and a scene that cannot get an image key must
+    // not take the foreign content down with it.
+    let mut fragments = Vec::new();
     let resolver = &layout_context.image_resolver;
-    let Some(image_key) = resolver.native_svg_images.image_key_for(
-        node,
-        &*resolver.image_cache,
-        &resolver.pending_svg_paints,
-        &native.tree,
-        device_size,
-        base_transform,
-    ) else {
-        return vec![];
-    };
+    if !native.tree.is_empty() &&
+        let Some(image_key) = resolver.native_svg_images.image_key_for(
+            node,
+            &*resolver.image_cache,
+            &resolver.pending_svg_paints,
+            &native.tree,
+            device_size,
+            base_transform,
+        )
+    {
+        fragments.push(Fragment::Image(Arc::new(ImageFragment {
+            base,
+            clip,
+            image_key: Some(image_key),
+            showing_broken_image_icon: false,
+            url: None,
+        })));
+    }
+    fragments.extend(layout_foreign_objects(
+        layout_context,
+        native,
+        viewport_transform,
+        rect,
+    ));
+    fragments
+}
 
-    vec![Fragment::Image(Arc::new(ImageFragment {
-        base,
-        clip,
-        image_key: Some(image_key),
-        showing_broken_image_icon: false,
-        url: None,
-    }))]
+/// Lays out each `<foreignObject>`'s content and places it in the SVG's box.
+///
+/// The content is laid out against the foreign object's own width and height
+/// in device-independent pixels, then wrapped in an anonymous
+/// `PositioningFragment` at the rectangle the viewport transform maps it to.
+/// From there it paints through the display list like any other HTML.
+fn layout_foreign_objects(
+    layout_context: &LayoutContext,
+    native: &NativeSVG,
+    viewport_transform: euclid::default::Transform2D<f32>,
+    svg_rect: PhysicalRect<Au>,
+) -> Vec<Fragment> {
+    use crate::fragment_tree::PositioningFragment;
+    use style::Zero as _;
+
+    use crate::geom::{PhysicalPoint, PhysicalSize};
+    use crate::positioned::PositioningContext;
+    use crate::sizing::{LazySize, SizeConstraint};
+    use crate::{ContainingBlock, ContainingBlockSize};
+
+    if native.foreign_objects.is_empty() {
+        return vec![];
+    }
+    let to_viewport = kurbo::Affine::new([
+        viewport_transform.m11 as f64,
+        viewport_transform.m12 as f64,
+        viewport_transform.m21 as f64,
+        viewport_transform.m22 as f64,
+        viewport_transform.m31 as f64,
+        viewport_transform.m32 as f64,
+    ]);
+
+    let mut fragments = Vec::new();
+    for foreign in &native.foreign_objects {
+        // Where the element's rectangle lands in the SVG's content box, and
+        // how much the chain scales it. Rotation and skew are not applied to
+        // the content; see the module docs.
+        let mapped = (to_viewport * foreign.transform).transform_rect_bbox(foreign.rect);
+        let scale = ((mapped.width() / foreign.rect.width()).abs()
+            + (mapped.height() / foreign.rect.height()).abs()) /
+            2.;
+        let (inline_size, block_size) = super::foreign::content_size(foreign, scale);
+        if inline_size <= Au::zero() || block_size <= Au::zero() {
+            continue;
+        }
+
+        let containing_block = ContainingBlock {
+            size: ContainingBlockSize {
+                inline: inline_size,
+                block: SizeConstraint::Definite(block_size),
+            },
+            style: &foreign.style,
+        };
+        let mut positioning_context = PositioningContext::default();
+        let layout = foreign.context.borrow().layout(
+            layout_context,
+            &mut positioning_context,
+            &containing_block,
+            &containing_block,
+            None,
+            &LazySize::intrinsic(),
+        );
+
+        let origin = PhysicalPoint::new(
+            svg_rect.origin.x + Au::from_f64_px(mapped.x0),
+            svg_rect.origin.y + Au::from_f64_px(mapped.y0),
+        );
+        let content_rect = PhysicalRect::new(
+            origin,
+            PhysicalSize::new(inline_size, block_size),
+        );
+        // Per SVG 2 the foreignObject establishes the containing block for
+        // its absolutely positioned descendants, and that is also the only
+        // correct place to resolve them: hoisting leaves a placeholder in the
+        // fragment tree whose target must be laid out by *someone*, or the
+        // stacking-context builder panics on the empty slot.
+        let mut children = layout.fragments;
+        positioning_context.layout_initial_containing_block_children(
+            layout_context,
+            &crate::DefiniteContainingBlock {
+                size: crate::geom::LogicalVec2 {
+                    inline: inline_size,
+                    block: block_size,
+                },
+                style: &foreign.style,
+            },
+            &mut children,
+        );
+        fragments.push(Fragment::Positioning(PositioningFragment::new_anonymous(
+            foreign.style.clone(),
+            content_rect,
+            children,
+            false, /* is_line_box */
+        )));
+    }
+    fragments
 }
 
 /// Whether `node` is painted by an enclosing native SVG viewport.
@@ -219,27 +353,7 @@ unsafe fn bounds_of(
     // not as a measurement of the content inside it, so this is the spec
     // answer rather than a placeholder for one.
     if *name == local_name!("foreignObject") {
-        let svg = style.get_svg();
-        let position = style.get_position();
-        let resolve = |length: &style::values::computed::LengthPercentage, basis: f64| {
-            length
-                .resolve(style::values::computed::Length::new(basis as f32))
-                .px() as f64
-        };
-        let size = |size: &style::values::generics::length::GenericSize<
-            style::values::generics::NonNegative<style::values::computed::LengthPercentage>,
-        >,
-                    basis: f64| match size {
-            style::values::generics::length::GenericSize::LengthPercentage(length) => {
-                resolve(&length.0, basis)
-            },
-            _ => 0.,
-        };
-        let x = resolve(&svg.x, basis.width);
-        let y = resolve(&svg.y, basis.height);
-        let width = size(&position.width, basis.width);
-        let height = size(&position.height, basis.height);
-        return Some((kurbo::Rect::new(x, y, x + width, y + height), 0., 0.));
+        return Some((super::resolve::foreign_object_rect(&style, basis), 0., 0.));
     }
     if *name == local_name!("text") || *name == local_name!("tspan") {
         let measured = super::text::measure(node, element, &style, font_context, basis)?;

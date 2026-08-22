@@ -450,6 +450,17 @@ impl<'a, Handler: PaintTraversalHandler> PaintTraversal<'a, Handler> {
         box_fragment: &Arc<BoxFragment>,
     ) {
         for child in &box_fragment.children {
+            self.traverse_replaced_content_child(state, box_fragment, child);
+        }
+    }
+
+    fn traverse_replaced_content_child(
+        &mut self,
+        state: &TraversalState,
+        box_fragment: &Arc<BoxFragment>,
+        child: &Fragment,
+    ) {
+        {
             match child {
                 Fragment::LayoutRoot(layout_root_fragment) => {
                     self.traverse_stacking_container(
@@ -473,6 +484,17 @@ impl<'a, Handler: PaintTraversalHandler> PaintTraversal<'a, Handler> {
                         &box_fragment.with_style(),
                         true, /* is_block_level */
                     );
+                },
+                // A replaced box's extra fragments may be wrapped in an
+                // anonymous positioning fragment that places them within the
+                // content box — natively laid out `<foreignObject>` content
+                // does this. Without this arm the wrapper fell into the
+                // catch-all below and the content silently never painted.
+                Fragment::Positioning(positioning_fragment) => {
+                    let state = state.push_positioning_fragment(positioning_fragment);
+                    for grandchild in &positioning_fragment.children {
+                        self.traverse_replaced_content_child(&state, box_fragment, grandchild);
+                    }
                 },
                 _ => {},
             }

@@ -46,7 +46,8 @@ use crate::layout_box_base::{IndependentFormattingContextLayoutResult, LayoutBox
 use crate::sizing::{
     ComputeInlineContentSizes, InlineContentSizesResult, LazySize, SizeConstraint,
 };
-use crate::svg::{self, NativeSVG, SVGViewport, native_svg_enabled};
+use crate::svg::integration::NativeSVG;
+use crate::svg::{self, SVGViewport, native_svg_enabled};
 use crate::style_ext::{AspectRatio, Clamp, ComputedValuesExt, LayoutStyle};
 use crate::{ConstraintSpace, ContainingBlock};
 
@@ -350,7 +351,7 @@ impl ReplacedContents {
         });
 
         let native =
-            svg::integration::build_native(node, viewport, &natural_size, &context.font_context);
+            svg::integration::build_native(node, viewport, &natural_size, context);
 
         (
             ReplacedContentKind::SVGElement {
