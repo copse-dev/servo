@@ -52,9 +52,31 @@ impl ImmutableOrigin {
         }
 
         match url.origin() {
-            Origin::Opaque(_) => ImmutableOrigin::new_opaque(),
+            Origin::Opaque(_) => ImmutableOrigin::new_for_non_special_scheme(url),
             Origin::Tuple(scheme, host, port) => ImmutableOrigin::Tuple(scheme, host, port),
         }
+    }
+
+    /// The URL standard gives every non-special-scheme URL an opaque origin,
+    /// but embedders that serve an application over a registered custom
+    /// protocol (e.g. `tauri://localhost`) expect the scheme to behave like a
+    /// standard one: a stable (scheme, host, port) origin, so that same-origin
+    /// checks, CSP `'self'`, and origin-keyed storage work across loads — the
+    /// treatment Chromium and WebKit give schemes registered as "standard".
+    /// Model URLs on embedder-registered secure schemes with a tuple origin
+    /// when they carry a host; everything else stays opaque. Such schemes
+    /// have no default port, represented here by the sentinel port 0.
+    fn new_for_non_special_scheme(url: &Url) -> ImmutableOrigin {
+        if crate::is_embedder_secure_scheme(url.scheme()) &&
+            let Some(host) = url.host()
+        {
+            return ImmutableOrigin::Tuple(
+                url.scheme().to_owned(),
+                host.to_owned(),
+                url.port().unwrap_or(0),
+            );
+        }
+        ImmutableOrigin::new_opaque()
     }
 
     pub fn same_origin(&self, other: &impl DomainComparable) -> bool {
@@ -194,6 +216,15 @@ impl ImmutableOrigin {
 
     /// <https://html.spec.whatwg.org/multipage/#ascii-serialisation-of-an-origin>
     pub fn ascii_serialization(&self) -> String {
+        // Tuple origins for embedder-registered custom schemes have no
+        // default port (sentinel 0); rust-url would serialize the sentinel
+        // as a literal ":0", so serialize those without a port instead
+        // (`tauri://localhost`, matching Chromium/WebKit).
+        if let ImmutableOrigin::Tuple(scheme, host, 0) = self &&
+            crate::is_embedder_secure_scheme(scheme)
+        {
+            return format!("{}://{}", scheme, host);
+        }
         self.clone().into_url_origin().ascii_serialization()
     }
 }

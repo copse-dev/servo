@@ -45,7 +45,7 @@ pub fn register_secure_scheme(scheme: &str) {
     }
 }
 
-fn is_embedder_secure_scheme(scheme: &str) -> bool {
+pub(crate) fn is_embedder_secure_scheme(scheme: &str) -> bool {
     EMBEDDER_SECURE_SCHEMES
         .read()
         .expect("secure scheme registry poisoned")

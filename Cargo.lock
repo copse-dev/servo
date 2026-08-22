@@ -8309,6 +8309,7 @@ dependencies = [
  "app_units",
  "arrayvec",
  "atomic_refcell",
+ "base64",
  "bitflags 2.13.1",
  "data-url",
  "euclid",

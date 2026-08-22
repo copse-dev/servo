@@ -15,7 +15,13 @@ pub(crate) struct UrlHelper;
 #[expect(non_snake_case)]
 impl UrlHelper {
     pub(crate) fn Origin(url: &ServoUrl) -> USVString {
-        USVString(quirks::origin(url.as_url()))
+        // Not `quirks::origin`: rust-url can only serialize its own notion of
+        // the origin, which is opaque ("null") for every non-special scheme.
+        // ServoUrl's origin knows about embedder-registered custom schemes
+        // (tuple origins, e.g. "tauri://localhost") and matches rust-url for
+        // everything else, keeping location.origin / URL.origin consistent
+        // with window.origin.
+        USVString(url.origin().ascii_serialization())
     }
     pub(crate) fn Href(url: &ServoUrl) -> USVString {
         USVString(quirks::href(url.as_url()).to_owned())
