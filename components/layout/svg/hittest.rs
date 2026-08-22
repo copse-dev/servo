@@ -235,6 +235,7 @@ mod test {
             root: SVGGroup {
                 transform: Affine::IDENTITY,
                 opacity: 1.,
+                clip: None,
                 children,
             },
         }
@@ -245,8 +246,9 @@ mod test {
             path,
             transform: Affine::IDENTITY,
             opacity: 1.,
-            fill: Some((RED, rule)),
+            fill: Some((Paint::Color(RED), rule)),
             stroke: None,
+            clip: None,
         })
     }
 
@@ -304,6 +306,7 @@ mod test {
                 width: 4.,
                 ..Default::default()
             }),
+            clip: None,
         })]);
         assert_eq!(at(&scene, 5., 5.), Some(0));
         // Just inside the 4-wide stroke, then just outside it.
@@ -324,6 +327,7 @@ mod test {
                 dash_array: vec![2., 8.],
                 ..Default::default()
             }),
+            clip: None,
         })]);
         // x=5 falls in a gap between dashes, but the line is still hittable
         // there: hit regions ignore dashing.
@@ -344,6 +348,7 @@ mod test {
             root: SVGGroup {
                 transform: Affine::translate((0., 10.)),
                 opacity: 1.,
+                clip: None,
                 children: vec![SVGNode::Shape(shape)],
             },
         };
@@ -411,12 +416,13 @@ mod test {
             path: geometry::rect(0., 0., 10., 10., None, None).expect("renders"),
             transform: Affine::IDENTITY,
             opacity: 1.,
-            fill: Some((RED, FillRule::NonZero)),
+            fill: Some((Paint::Color(RED), FillRule::NonZero)),
             stroke: Some(Stroke {
                 paint: Paint::Color(RED),
                 width: 4.,
                 ..Default::default()
             }),
+            clip: None,
         })]);
         let fill_only = HitRegions {
             fill: true,

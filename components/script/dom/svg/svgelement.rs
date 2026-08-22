@@ -387,6 +387,33 @@ impl<'dom> LayoutDom<'dom, SVGElement> {
         );
 
         // Parse geometry attributes based on element type
+        // `clip-path` is a presentation attribute like the paint properties,
+        // so mapping it here is what makes `clip-path="url(#id)"` reach the
+        // cascade; without it the computed value stays `none` and the
+        // attribute does nothing at all.
+        self.parse_svg_attribute(
+            &parser_context,
+            "clip-path",
+            longhands::clip_path::parse_declared,
+            push,
+        );
+        // `clip-rule` is gecko-gated in stylo, so a clip path always uses the
+        // non-zero rule for now.
+
+        // <stop>: https://svgwg.org/svg2-draft/pservers.html#StopColorProperties
+        self.parse_svg_attribute(
+            &parser_context,
+            "stop-color",
+            longhands::stop_color::parse_declared,
+            push,
+        );
+        self.parse_svg_attribute(
+            &parser_context,
+            "stop-opacity",
+            longhands::stop_opacity::parse_declared,
+            push,
+        );
+
         // <circle>: https://svgwg.org/svg2-draft/shapes.html#CircleElement
         if element.downcast::<SVGCircleElement>().is_some() {
             self.parse_svg_attribute(&parser_context, "cx", longhands::cx::parse_declared, push);

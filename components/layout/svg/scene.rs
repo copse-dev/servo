@@ -13,7 +13,7 @@ use std::hash::{Hash, Hasher};
 
 use kurbo::{Affine, BezPath, PathEl, Point};
 
-use super::paint::{FillRule, Rgba, Stroke};
+use super::paint::{FillRule, GradientGeometry, Paint, Stroke};
 
 /// A whole `<svg>` subtree, ready to paint.
 #[derive(Clone, Debug)]
@@ -25,6 +25,8 @@ pub(crate) struct SVGTree {
 pub(crate) struct SVGGroup {
     pub transform: Affine,
     pub opacity: f32,
+    /// `clip-path`, already resolved into this element's own coordinates.
+    pub clip: Option<BezPath>,
     pub children: Vec<SVGNode>,
 }
 
@@ -41,9 +43,11 @@ pub(crate) struct SVGShape {
     pub opacity: f32,
     /// `None` when nothing should be filled — `fill: none`, a fully
     /// transparent paint, or an unresolved paint server.
-    pub fill: Option<(Rgba, FillRule)>,
+    pub fill: Option<(Paint, FillRule)>,
     /// `None` when the stroke would put no pixels on the page.
     pub stroke: Option<Stroke>,
+    /// `clip-path`, already resolved into this element's own coordinates.
+    pub clip: Option<BezPath>,
 }
 
 impl SVGTree {
@@ -77,6 +81,7 @@ pub(crate) fn content_hash(tree: &SVGTree) -> u64 {
 fn hash_group(group: &SVGGroup, hasher: &mut impl Hasher) {
     hash_affine(&group.transform, hasher);
     group.opacity.to_bits().hash(hasher);
+    hash_optional_path(&group.clip, hasher);
     group.children.len().hash(hasher);
     for child in &group.children {
         match child {
@@ -94,13 +99,14 @@ fn hash_group(group: &SVGGroup, hasher: &mut impl Hasher) {
 
 fn hash_shape(shape: &SVGShape, hasher: &mut impl Hasher) {
     hash_path(&shape.path, hasher);
+    hash_optional_path(&shape.clip, hasher);
     hash_affine(&shape.transform, hasher);
     shape.opacity.to_bits().hash(hasher);
     match &shape.fill {
         None => 0u8.hash(hasher),
-        Some((color, rule)) => {
+        Some((paint, rule)) => {
             1u8.hash(hasher);
-            color.hash(hasher);
+            hash_paint(paint, hasher);
             rule.hash(hasher);
         },
     }
@@ -108,7 +114,7 @@ fn hash_shape(shape: &SVGShape, hasher: &mut impl Hasher) {
         None => 0u8.hash(hasher),
         Some(stroke) => {
             1u8.hash(hasher);
-            stroke.paint.hash(hasher);
+            hash_paint(&stroke.paint, hasher);
             stroke.width.to_bits().hash(hasher);
             stroke.line_cap.hash(hasher);
             stroke.line_join.hash(hasher);
@@ -118,6 +124,61 @@ fn hash_shape(shape: &SVGShape, hasher: &mut impl Hasher) {
             for dash in &stroke.dash_array {
                 dash.to_bits().hash(hasher);
             }
+        },
+    }
+}
+
+/// `Paint` cannot derive `Hash` because a gradient carries `f32`/`f64`
+/// offsets and coordinates.
+fn hash_paint(paint: &Paint, hasher: &mut impl Hasher) {
+    match paint {
+        Paint::None => 0u8.hash(hasher),
+        Paint::Color(color) => {
+            1u8.hash(hasher);
+            color.hash(hasher);
+        },
+        Paint::Gradient(gradient) => {
+            2u8.hash(hasher);
+            match gradient.geometry {
+                GradientGeometry::Linear { x1, y1, x2, y2 } => {
+                    (0u8, x1.to_bits(), y1.to_bits(), x2.to_bits(), y2.to_bits()).hash(hasher)
+                },
+                GradientGeometry::Radial {
+                    cx,
+                    cy,
+                    r,
+                    fx,
+                    fy,
+                    fr,
+                } => (
+                    1u8,
+                    cx.to_bits(),
+                    cy.to_bits(),
+                    r.to_bits(),
+                    fx.to_bits(),
+                    fy.to_bits(),
+                    fr.to_bits(),
+                )
+                    .hash(hasher),
+            }
+            gradient.units.hash(hasher);
+            gradient.spread.hash(hasher);
+            hash_affine(&gradient.transform, hasher);
+            gradient.stops.len().hash(hasher);
+            for stop in &gradient.stops {
+                stop.offset.to_bits().hash(hasher);
+                stop.color.hash(hasher);
+            }
+        },
+    }
+}
+
+fn hash_optional_path(path: &Option<BezPath>, hasher: &mut impl Hasher) {
+    match path {
+        None => 0u8.hash(hasher),
+        Some(path) => {
+            1u8.hash(hasher);
+            hash_path(path, hasher);
         },
     }
 }

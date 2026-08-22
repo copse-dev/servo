@@ -31,6 +31,7 @@ pub(crate) mod integration;
 pub(crate) mod image;
 pub(crate) mod number;
 pub(crate) mod paint;
+pub(crate) mod pservers;
 pub(crate) mod render;
 pub(crate) mod resolve;
 pub(crate) mod scene;

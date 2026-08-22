@@ -12,12 +12,16 @@
 //! Like [`super::scene`], this takes no stylo or DOM types, which is what lets
 //! it be tested against actual pixels rather than against a trace.
 
-use kurbo::{Affine, Cap, Join, Stroke as KurboStroke};
+use kurbo::{Affine, Cap, Join, Point, Shape as _, Stroke as KurboStroke};
 use vello_cpu::peniko::color::{AlphaColor, Srgb};
 use vello_cpu::peniko::{BlendMode, Fill};
-use vello_cpu::{Pixmap, RenderContext, RenderMode, Resources};
+use vello_cpu::peniko;
+use vello_cpu::{PaintType, Pixmap, RenderContext, RenderMode, Resources};
 
-use super::paint::{FillRule, LineCap, LineJoin, Rgba, Stroke};
+use super::paint::{
+    self, FillRule, Gradient, GradientGeometry, GradientUnits, LineCap, LineJoin, Paint, Rgba,
+    SpreadMethod, Stroke,
+};
 use super::scene::{SVGGroup, SVGNode, SVGShape, SVGTree};
 
 /// Paints a tree into a new pixmap of `width` x `height` device pixels.
@@ -44,11 +48,17 @@ fn paint_group(context: &mut RenderContext, group: &SVGGroup, parent_transform: 
 
     // Group opacity composites the group as a whole, so it needs a layer:
     // applying it per child would let overlapping siblings show through each
-    // other. A fully opaque group does not pay for one.
-    let needs_layer = group.opacity < 1.;
+    // other. A clip needs one too. A plain opaque group pays for neither.
+    let needs_layer = group.opacity < 1. || group.clip.is_some();
     if needs_layer {
         context.set_transform(transform);
-        context.push_layer(None, Some(BlendMode::default()), Some(group.opacity), None, None);
+        context.push_layer(
+            group.clip.as_ref(),
+            Some(BlendMode::default()),
+            Some(group.opacity),
+            None,
+            None,
+        );
     }
 
     for child in &group.children {
@@ -69,30 +79,50 @@ fn paint_shape(context: &mut RenderContext, shape: &SVGShape, parent_transform: 
 
     // Element opacity is a group-like effect too: a shape with both a fill and
     // a stroke must composite them together before applying it, or the stroke
-    // shows through its own translucent fill where they overlap.
-    let needs_layer =
-        shape.opacity < 1. && shape.fill.is_some() && shape.stroke.is_some();
+    // shows through its own translucent fill where they overlap. A clip also
+    // needs a layer.
+    let needs_layer = (shape.opacity < 1. && shape.fill.is_some() && shape.stroke.is_some()) ||
+        shape.clip.is_some();
     if needs_layer {
-        context.push_layer(None, Some(BlendMode::default()), Some(shape.opacity), None, None);
+        context.push_layer(
+            shape.clip.as_ref(),
+            Some(BlendMode::default()),
+            Some(shape.opacity),
+            None,
+            None,
+        );
     }
     // Without a layer the opacity folds into each paint's alpha.
     let alpha = if needs_layer { 1. } else { shape.opacity };
+    // The clip is in the shape's own space, which `set_transform` above
+    // established, so it needs no mapping of its own.
 
-    if let Some((color, rule)) = shape.fill {
+    // A gradient in `objectBoundingBox` units is defined against the shape's
+    // own bounds, so they have to be measured before either paint is built.
+    let bounds = shape.path.bounding_box();
+
+    if let Some((paint, rule)) = &shape.fill &&
+        let Some((paint, paint_transform)) = to_paint(&paint.clone().multiply_alpha(alpha), bounds)
+    {
         context.set_fill_rule(match rule {
             FillRule::NonZero => Fill::NonZero,
             FillRule::EvenOdd => Fill::EvenOdd,
         });
-        context.set_paint(to_alpha_color(color.multiply_alpha(alpha)));
+        context.set_paint(paint);
+        apply_paint_transform(context, paint_transform);
         context.fill_path(&shape.path);
+        context.reset_paint_transform();
     }
 
-    if let Some(stroke) = &shape.stroke {
+    if let Some(stroke) = &shape.stroke &&
+        let Some((paint, paint_transform)) =
+            to_paint(&stroke.paint.clone().multiply_alpha(alpha), bounds)
+    {
         context.set_stroke(to_kurbo_stroke(stroke));
-        if let Some(color) = stroke.paint.color() {
-            context.set_paint(to_alpha_color(color.multiply_alpha(alpha)));
-            context.stroke_path(&shape.path);
-        }
+        context.set_paint(paint);
+        apply_paint_transform(context, paint_transform);
+        context.stroke_path(&shape.path);
+        context.reset_paint_transform();
     }
 
     if needs_layer {
@@ -100,8 +130,91 @@ fn paint_shape(context: &mut RenderContext, shape: &SVGShape, parent_transform: 
     }
 }
 
+fn apply_paint_transform(context: &mut RenderContext, transform: Option<Affine>) {
+    match transform {
+        Some(transform) => context.set_paint_transform(transform),
+        None => context.reset_paint_transform(),
+    }
+}
+
 fn to_alpha_color(color: Rgba) -> AlphaColor<Srgb> {
     AlphaColor::from_rgba8(color.red, color.green, color.blue, color.alpha)
+}
+
+/// A resolved [`Paint`] as something `vello_cpu` can paint with, or `None`
+/// when it would put no pixels down.
+///
+/// `bounds` is the shape's own bounding box, needed for the default
+/// `objectBoundingBox` gradient units.
+fn to_paint(paint: &Paint, bounds: kurbo::Rect) -> Option<(PaintType, Option<Affine>)> {
+    match paint {
+        Paint::None => None,
+        Paint::Color(color) => {
+            (!color.is_invisible()).then(|| (to_alpha_color(*color).into(), None))
+        },
+        Paint::Gradient(gradient) => to_gradient(gradient, bounds),
+    }
+}
+
+fn to_gradient(
+    gradient: &Gradient,
+    bounds: kurbo::Rect,
+) -> Option<(PaintType, Option<Affine>)> {
+    let stops = paint::normalize_stops(&gradient.stops)?;
+    // One stop is a solid colour, not a gradient; peniko would be within its
+    // rights to reject the degenerate ramp.
+    if stops.len() == 1 {
+        let color = stops[0].color;
+        return (!color.is_invisible()).then(|| (to_alpha_color(color).into(), None));
+    }
+
+    // In `objectBoundingBox` units the coordinates are fractions of the
+    // shape's bounds, expressed as an extra transform rather than by scaling
+    // the coordinates, so a non-uniform box skews the gradient as it should.
+    let units_transform = match gradient.units {
+        GradientUnits::UserSpaceOnUse => Affine::IDENTITY,
+        GradientUnits::ObjectBoundingBox => paint::bounding_box_transform(bounds)?,
+    };
+
+    let mut built = match gradient.geometry {
+        GradientGeometry::Linear { x1, y1, x2, y2 } => {
+            peniko::Gradient::new_linear(Point::new(x1, y1), Point::new(x2, y2))
+        },
+        GradientGeometry::Radial {
+            cx,
+            cy,
+            r,
+            fx,
+            fy,
+            fr,
+        } => peniko::Gradient::new_two_point_radial(
+            Point::new(fx, fy),
+            fr as f32,
+            Point::new(cx, cy),
+            r as f32,
+        ),
+    };
+    built.extend = match gradient.spread {
+        SpreadMethod::Pad => peniko::Extend::Pad,
+        SpreadMethod::Reflect => peniko::Extend::Reflect,
+        SpreadMethod::Repeat => peniko::Extend::Repeat,
+    };
+    built.stops = peniko::ColorStops(
+        stops
+            .iter()
+            .map(|stop| peniko::ColorStop {
+                offset: stop.offset,
+                color: to_alpha_color(stop.color).into(),
+            })
+            .collect(),
+    );
+
+    // peniko's gradient carries no transform of its own, so the units mapping
+    // and `gradientTransform` are handed to the context as a paint transform.
+    Some((
+        PaintType::Gradient(built),
+        Some(units_transform * gradient.transform),
+    ))
 }
 
 fn to_kurbo_stroke(stroke: &Stroke) -> KurboStroke {
@@ -157,6 +270,7 @@ mod test {
             root: SVGGroup {
                 transform: Affine::IDENTITY,
                 opacity: 1.,
+                clip: None,
                 children,
             },
         }
@@ -167,8 +281,9 @@ mod test {
             path: geometry::rect(x, y, w, h, None, None).expect("renders"),
             transform: Affine::IDENTITY,
             opacity: 1.,
-            fill: Some((color, FillRule::NonZero)),
+            fill: Some((Paint::Color(color), FillRule::NonZero)),
             stroke: None,
+            clip: None,
         })
     }
 
@@ -242,6 +357,7 @@ mod test {
             root: SVGGroup {
                 transform: Affine::translate((0., 4.)),
                 opacity: 1.,
+                clip: None,
                 children: vec![SVGNode::Shape(shape)],
             },
         };
@@ -260,6 +376,7 @@ mod test {
             root: SVGGroup {
                 transform: Affine::IDENTITY,
                 opacity: 0.5,
+                clip: None,
                 children: vec![
                     filled_rect(0., 0., 8., 8., RED),
                     filled_rect(0., 0., 8., 8., BLUE),
@@ -285,6 +402,7 @@ mod test {
                 width: 2.,
                 ..Default::default()
             }),
+            clip: None,
         })]);
         let pixmap = render(&scene, 8, 8, Affine::IDENTITY);
         // A width-2 stroke straddles the edge, so it covers one pixel either
@@ -307,8 +425,9 @@ mod test {
                     path: path.clone(),
                     transform: Affine::IDENTITY,
                     opacity: 1.,
-                    fill: Some((RED, rule)),
+                    fill: Some((Paint::Color(RED), rule)),
                     stroke: None,
+                    clip: None,
                 })]),
                 8,
                 8,
@@ -334,6 +453,7 @@ mod test {
                 dash_array: vec![4., 4.],
                 ..Default::default()
             }),
+            clip: None,
         })]);
         let pixmap = render(&scene, 16, 8, Affine::IDENTITY);
         // On for [0,4), off for [4,8), on again for [8,12).

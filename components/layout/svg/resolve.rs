@@ -15,7 +15,7 @@
 
 use web_atoms::{LocalName, local_name, ns};
 use kurbo::{Affine, BezPath};
-use layout_api::LayoutElement as _;
+use layout_api::{LayoutElement as _, LayoutNode as _};
 use style::color::{AbsoluteColor, ColorSpace};
 use style::computed_values::stroke_linecap::T as StrokeLinecap;
 use style::computed_values::stroke_linejoin::T as StrokeLinejoin;
@@ -25,14 +25,18 @@ use style::properties::ComputedValues;
 use style::values::computed::{DProperty, Length, LengthPercentage};
 use style::values::generics::NonNegative;
 use style::values::generics::basic_shape::{
-    ArcSweep, CommandEndPoint, ControlPoint, FillRule as StyloFillRule, GenericShapeCommand,
+    ArcSweep, CommandEndPoint, ControlPoint, FillRule as StyloFillRule, GenericClipPath,
+    GenericShapeCommand,
 };
 use style::values::generics::length::{GenericLengthPercentageOrAuto, GenericSize};
+use style::url::ComputedUrl;
 use style::values::generics::svg::{SVGLength, SVGPaintKind, SVGStrokeDashArray};
 
 use super::geometry::{self, PathSegment};
 use super::hittest::PointerEvents;
 use super::paint::{FillRule, LineCap, LineJoin, Paint, PercentageBasis, Rgba, Stroke};
+use super::paint::GradientUnits;
+use super::pservers::PaintServers;
 use super::transform::parse_transform_list;
 use script::layout_dom::ServoLayoutElement;
 
@@ -157,11 +161,14 @@ pub(crate) fn opacity(style: &ComputedValues) -> f32 {
 }
 
 /// The resolved `fill` paint and winding rule.
-pub(crate) fn fill(style: &ComputedValues, current_color: &AbsoluteColor) -> (Paint, FillRule) {
+pub(crate) fn fill(
+    style: &ComputedValues,
+    current_color: &AbsoluteColor,
+    paint_servers: &PaintServers<'_>,
+) -> (Paint, FillRule) {
     let svg = style.get_inherited_svg();
-    let paint = paint_kind(&svg.fill.kind, current_color)
-        .map(|color| color.multiply_alpha(opacity_value(&svg.fill_opacity)))
-        .map_or(Paint::None, Paint::Color);
+    let paint = paint_kind(&svg.fill.kind, current_color, paint_servers)
+        .multiply_alpha(opacity_value(&svg.fill_opacity));
     let rule = match svg.fill_rule {
         StyloFillRule::Nonzero => FillRule::NonZero,
         StyloFillRule::Evenodd => FillRule::EvenOdd,
@@ -174,11 +181,11 @@ pub(crate) fn stroke(
     style: &ComputedValues,
     current_color: &AbsoluteColor,
     basis: PercentageBasis,
+    paint_servers: &PaintServers<'_>,
 ) -> Stroke {
     let svg = style.get_inherited_svg();
-    let paint = paint_kind(&svg.stroke.kind, current_color)
-        .map(|color| color.multiply_alpha(opacity_value(&svg.stroke_opacity)))
-        .map_or(Paint::None, Paint::Color);
+    let paint = paint_kind(&svg.stroke.kind, current_color, paint_servers)
+        .multiply_alpha(opacity_value(&svg.stroke_opacity));
 
     let dash_array = match &svg.stroke_dasharray {
         // `context-value` is a Gecko-only extension for marker content.
@@ -219,13 +226,30 @@ pub(crate) fn stroke(
 fn paint_kind(
     kind: &SVGPaintKind<style::values::computed::Color, style::values::computed::url::ComputedUrl>,
     current_color: &AbsoluteColor,
-) -> Option<Rgba> {
+    paint_servers: &PaintServers<'_>,
+) -> Paint {
     match kind {
-        SVGPaintKind::None => None,
-        SVGPaintKind::Color(color) => Some(to_rgba(&color.resolve_to_absolute(current_color))),
-        SVGPaintKind::PaintServer(_) => None,
+        SVGPaintKind::None => Paint::None,
+        SVGPaintKind::Color(color) => {
+            Paint::Color(to_rgba(&color.resolve_to_absolute(current_color)))
+        },
+        // An unresolvable reference — a missing id, or a `<pattern>`, which is
+        // not implemented — paints nothing rather than black, so the shape
+        // goes missing instead of turning into a solid blob.
+        // A valid computed url is absolutized against the document base, so
+        // only its fragment identifies the paint server. An invalid one keeps
+        // the author's original string, which still carries the fragment.
+        SVGPaintKind::PaintServer(url) => {
+            let text = match url {
+                ComputedUrl::Valid(url) => url.as_str(),
+                ComputedUrl::Invalid(text) => text.as_str(),
+            };
+            paint_servers
+                .lookup(text)
+                .map_or(Paint::None, Paint::Gradient)
+        },
         // Gecko-only, and only meaningful inside marker content.
-        SVGPaintKind::ContextFill | SVGPaintKind::ContextStroke => None,
+        SVGPaintKind::ContextFill | SVGPaintKind::ContextStroke => Paint::None,
     }
 }
 
@@ -236,7 +260,7 @@ fn opacity_value(opacity: &style::values::computed::SVGOpacity) -> f32 {
     }
 }
 
-fn to_rgba(color: &AbsoluteColor) -> Rgba {
+pub(crate) fn to_rgba(color: &AbsoluteColor) -> Rgba {
     let srgb = color.to_color_space(ColorSpace::Srgb);
     let channel = |value: f32| (value.clamp(0., 1.) * 255.).round() as u8;
     Rgba {
@@ -409,4 +433,75 @@ pub(crate) fn pointer_events(style: &ComputedValues) -> PointerEvents {
         StyloPointerEvents::Stroke => PointerEvents::Stroke,
         StyloPointerEvents::All => PointerEvents::All,
     }
+}
+
+/// The clip path for an element, in that element's own coordinates.
+///
+/// Only `clip-path: url(#id)` referencing a `<clipPath>` is handled; the CSS
+/// basic shapes (`circle()`, `inset()`, …) are a separate feature and resolve
+/// to no clip rather than a wrong one.
+///
+/// A reference that does not resolve means *no clip*, not a hidden element:
+/// <https://drafts.fxtf.org/css-masking-1/#the-clip-path> says an invalid
+/// reference makes the property be ignored. WPT's
+/// `css-masking/clip-path/reference-nonexisting-existing-local.html` pins this
+/// down — its reference rendering is the unclipped element. SVG 1.1 treated it
+/// as an error that suppressed rendering, so it is an easy thing to get
+/// backwards, and getting it backwards silently hides content.
+pub(crate) fn clip_path(
+    style: &ComputedValues,
+    paint_servers: &PaintServers<'_>,
+    basis: PercentageBasis,
+    bounds: kurbo::Rect,
+) -> Option<ClipResolution> {
+    let url = match &style.get_svg().clip_path {
+        GenericClipPath::None => return None,
+        GenericClipPath::Url(url) => url,
+        // A basic shape or a reference box; not implemented.
+        _ => return None,
+    };
+    let text = match url {
+        ComputedUrl::Valid(url) => url.as_str(),
+        ComputedUrl::Invalid(text) => text.as_str(),
+    };
+    let definition = paint_servers.clip_path(text)?;
+
+    // A clipPath's own children are shapes; their union is the clip region.
+    let mut union: Option<kurbo::BezPath> = None;
+    for child in definition.node.dom_children() {
+        let Some(element) = child.as_element() else {
+            continue;
+        };
+        let Some(child_style) = super::tree::primary_style(element) else {
+            continue;
+        };
+        let Some(path) = shape(element, &child_style, basis) else {
+            continue;
+        };
+        let path = transform(element, &child_style, basis) * path;
+        match &mut union {
+            Some(existing) => existing.extend(path),
+            None => union = Some(path),
+        }
+    }
+    let union = union?;
+
+    Some(ClipResolution::Path(match definition.units {
+        GradientUnits::UserSpaceOnUse => union,
+        // In objectBoundingBox units the clip is expressed as fractions of the
+        // clipped element's own bounds. A shape with no extent has nothing to
+        // map onto, and an empty clip region hides it — which is right here,
+        // unlike the unresolvable-reference case above.
+        GradientUnits::ObjectBoundingBox => match super::paint::bounding_box_transform(bounds) {
+            Some(transform) => transform * union,
+            None => return Some(ClipResolution::ClipEverything),
+        },
+    }))
+}
+
+/// What a `clip-path` resolved to.
+pub(crate) enum ClipResolution {
+    Path(kurbo::BezPath),
+    /// An unresolvable reference, which hides the element entirely.
+    ClipEverything,
 }

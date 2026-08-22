@@ -23,6 +23,7 @@ use style::properties::ComputedValues;
 use web_atoms::local_name;
 
 use super::paint::{self, PercentageBasis};
+use super::pservers::PaintServers;
 use super::scene::{SVGGroup, SVGNode, SVGShape, SVGTree};
 use super::resolve;
 
@@ -38,16 +39,34 @@ use super::resolve;
 /// element's natural size otherwise.
 pub(crate) fn build(svg_root: ServoLayoutNode<'_>, user_space_size: (f64, f64)) -> SVGTree {
     let basis = PercentageBasis::for_viewport(user_space_size.0, user_space_size.1);
+    // One scan of the subtree up front, so a shape referencing a gradient does
+    // not have to search for it. Skipped entirely when there are none.
+    let paint_servers = PaintServers::collect(svg_root);
+    let context = BuildContext {
+        basis,
+        paint_servers,
+    };
     let mut root = SVGGroup {
         transform: Affine::IDENTITY,
         opacity: 1.,
+        clip: None,
         children: Vec::new(),
     };
-    append_children(svg_root, basis, &mut root.children);
+    append_children(svg_root, &context, &mut root.children);
     SVGTree { root }
 }
 
-fn append_children(parent: ServoLayoutNode<'_>, basis: PercentageBasis, out: &mut Vec<SVGNode>) {
+/// What the walk needs at every node.
+pub(crate) struct BuildContext<'dom> {
+    pub basis: PercentageBasis,
+    pub paint_servers: PaintServers<'dom>,
+}
+
+fn append_children<'dom>(
+    parent: ServoLayoutNode<'dom>,
+    context: &BuildContext<'dom>,
+    out: &mut Vec<SVGNode>,
+) {
     for child in parent.dom_children() {
         let Some(element) = child.as_element() else {
             // Text nodes only matter inside `<text>`, which is out of scope.
@@ -57,18 +76,19 @@ fn append_children(parent: ServoLayoutNode<'_>, basis: PercentageBasis, out: &mu
             // The style system skipped this element entirely.
             continue;
         };
-        if let Some(node) = build_node(child, element, &style, basis) {
+        if let Some(node) = build_node(child, element, &style, context) {
             out.push(node);
         }
     }
 }
 
-fn build_node(
-    node: ServoLayoutNode<'_>,
-    element: ServoLayoutElement<'_>,
+fn build_node<'dom>(
+    node: ServoLayoutNode<'dom>,
+    element: ServoLayoutElement<'dom>,
     style: &ComputedValues,
-    basis: PercentageBasis,
+    context: &BuildContext<'dom>,
 ) -> Option<SVGNode> {
+    let basis = context.basis;
     let name = element.local_name();
 
     // Elements that never render, and whose subtrees never render with them.
@@ -113,12 +133,23 @@ fn build_node(
     // establishes its own viewport, which is not handled yet; treating it as
     // a plain group at least renders its children in the parent's space.
     if *name == local_name!("g") || *name == local_name!("a") || *name == local_name!("svg") {
+        // A group's own bounds are not known before its children are built,
+        // so an objectBoundingBox clip on a group is resolved against an empty
+        // box and therefore hides it — the same answer as a degenerate box,
+        // and better than silently ignoring the clip.
+        let clip = match resolve::clip_path(style, &context.paint_servers, basis, kurbo::Rect::ZERO)
+        {
+            Some(resolve::ClipResolution::ClipEverything) => return None,
+            Some(resolve::ClipResolution::Path(path)) => Some(path),
+            None => None,
+        };
         let mut group = SVGGroup {
             transform,
             opacity,
+            clip,
             children: Vec::new(),
         };
-        append_children(node, basis, &mut group.children);
+        append_children(node, context, &mut group.children);
         return (!group.children.is_empty()).then_some(SVGNode::Group(group));
     }
 
@@ -131,8 +162,8 @@ fn build_node(
 
     let path = resolve::shape(element, style, basis)?;
     let current_color = style.get_inherited_text().clone_color();
-    let (fill_paint, fill_rule) = resolve::fill(style, &current_color);
-    let mut stroke = resolve::stroke(style, &current_color, basis);
+    let (fill_paint, fill_rule) = resolve::fill(style, &current_color, &context.paint_servers);
+    let mut stroke = resolve::stroke(style, &current_color, basis, &context.paint_servers);
 
     // `pathLength` renormalizes distances along the path, which for painting
     // means the dash pattern. Only measure the path when the attribute is
@@ -154,15 +185,26 @@ fn build_node(
     // computes. A `<polyline>` is filled, as if its last point joined its
     // first — an open outline, but not an unfillable one.
     let fill = (*name != local_name!("line"))
-        .then(|| fill_paint.color().map(|color| (color, fill_rule)))
+        .then(|| fill_paint.is_visible().then_some((fill_paint, fill_rule)))
         .flatten();
 
+    let clip = match resolve::clip_path(
+        style,
+        &context.paint_servers,
+        basis,
+        path.bounding_box(),
+    ) {
+        Some(resolve::ClipResolution::ClipEverything) => return None,
+        Some(resolve::ClipResolution::Path(path)) => Some(path),
+        None => None,
+    };
     let shape = SVGShape {
         path,
         transform,
         opacity,
         fill,
         stroke: stroke.is_visible().then_some(stroke),
+        clip,
     };
     (shape.fill.is_some() || shape.stroke.is_some()).then_some(SVGNode::Shape(shape))
 }
