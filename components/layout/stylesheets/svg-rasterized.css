@@ -1,0 +1,23 @@
+/* This Source Code Form is subject to the terms of the Mozilla Public
+ * License, v. 2.0. If a copy of the MPL was not distributed with this
+ * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
+
+/*
+ * Applied only when `layout.svg.native.enabled` is off, i.e. when an <svg> is
+ * rendered by serializing its subtree and rasterizing it.
+ *
+ * Until servo supports svg properly, make sure to at least prevent svg
+ * children from being layed out and rendered like usual html.
+ * https://github.com/servo/servo/issues/10646
+ *
+ * This cannot apply on the native path. `display: none` prunes the style
+ * traversal, so the subtree below each direct child of the <svg> never gets
+ * computed styles at all — which is invisible to the rasterization path,
+ * because it re-parses serialized markup, but fatal to native layout, where a
+ * <g>'s children would simply not exist. Nothing is lost by dropping it: an
+ * <svg> is replaced content, so layout never builds boxes for its descendants
+ * either way.
+ */
+svg > * {
+  display: none;
+}

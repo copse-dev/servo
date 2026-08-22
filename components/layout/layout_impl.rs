@@ -82,6 +82,7 @@ use webrender_api::ExternalScrollId;
 use webrender_api::units::{DevicePixel, LayoutVector2D};
 
 use crate::accessibility_tree::AccessibilityTree;
+use crate::svg::image::NativeSVGImages;
 use crate::context::{CachedImageOrError, ImageResolver, LayoutContext};
 use crate::display_list::{DisplayListBuilder, HitTest, PaintTimingHandler, StackingContextTree};
 use crate::dom::NodeExt;
@@ -113,6 +114,7 @@ static HTML_MODE_CSS: &[u8] = include_bytes!("./stylesheets/html-mode.css");
 
 /// A CSS file to style the Servo browser.
 static SERVO_CSS: &[u8] = include_bytes!("./stylesheets/servo.css");
+static SVG_RASTERIZED_CSS: &[u8] = include_bytes!("./stylesheets/svg-rasterized.css");
 
 /// A CSS file to style the presentational hints.
 static PRESENTATIONAL_HINTS_CSS: &[u8] = include_bytes!("./stylesheets/presentational-hints.css");
@@ -206,6 +208,9 @@ pub struct LayoutThread {
     /// Cross-process access to the `Paint` API.
     paint_api: CrossProcessPaintApi,
 
+    /// Compositor image keys for natively painted SVG; see [`crate::svg::image`].
+    native_svg_images: Arc<NativeSVGImages>,
+
     /// Debug options, copied from configuration to this `LayoutThread` in order
     /// to avoid having to constantly access the thread-safe global options.
     debug: DiagnosticsLogging,
@@ -246,7 +251,8 @@ impl Drop for LayoutThread {
             .font_context
             .collect_unused_webrender_resources(true /* all */);
         self.paint_api
-            .remove_unused_font_resources(self.webview_id.into(), keys, instance_keys)
+            .remove_unused_font_resources(self.webview_id.into(), keys, instance_keys);
+        self.native_svg_images.release_all(&self.paint_api);
     }
 }
 
@@ -340,7 +346,17 @@ impl Layout for LayoutThread {
             let Some(node) = node else {
                 return NodeRenderingType::NotRendered;
             };
-            node.rendering_type()
+            match node.rendering_type() {
+                // Safety: this is a synchronous script query, so no layout
+                // workers are running.
+                NodeRenderingType::NotRendered => {
+                    #[expect(unsafe_code)]
+                    unsafe {
+                        crate::svg::rendering_type_in_native_subtree(node)
+                    }
+                },
+                rendering_type => rendering_type,
+            }
         })
     }
 
@@ -813,6 +829,7 @@ impl LayoutThread {
             box_tree: Default::default(),
             fragment_tree: Default::default(),
             stacking_context_tree: Default::default(),
+            native_svg_images: Default::default(),
             paint_api: config.paint_api,
             stylist: Stylist::new(device, QuirksMode::NoQuirks),
             resolved_images_cache: Default::default(),
@@ -1008,11 +1025,17 @@ impl LayoutThread {
             pending_svg_elements_for_serialization: Mutex::default(),
             animating_images: reflow_request.animating_images.clone(),
             animation_timeline_value: reflow_request.animation_timeline_value,
+            native_svg_images: self.native_svg_images.clone(),
+            pending_svg_paints: Mutex::default(),
         });
         let mut reflow_statistics = Default::default();
 
         let (mut reflow_phases_run, iframe_sizes, changed_web_fonts) = self
             .restyle_and_build_trees(&mut reflow_request, document, root_element, &image_resolver);
+        NativeSVGImages::flush(
+            &self.paint_api,
+            std::mem::take(&mut *image_resolver.pending_svg_paints.lock()),
+        );
         if self.build_stacking_context_tree_for_reflow(&reflow_request) {
             reflow_phases_run.insert(ReflowPhasesRun::BuiltStackingContextTree);
         }
@@ -1653,7 +1676,7 @@ fn get_ua_stylesheets(shared_lock: &SharedRwLock) -> Rc<UserAgentStylesheets> {
             .get_or_init(|| {
                 // FIXME: presentational-hints.css should be at author origin with zero specificity.
                 //        (Does it make a difference?)
-                let user_agent_stylesheets = vec![
+                let mut user_agent_stylesheets = vec![
                     parse_ua_stylesheet(shared_lock, "user-agent.css", USER_AGENT_CSS),
                     parse_ua_stylesheet(shared_lock, "servo.css", SERVO_CSS),
                     parse_ua_stylesheet(
@@ -1662,6 +1685,13 @@ fn get_ua_stylesheets(shared_lock: &SharedRwLock) -> Rc<UserAgentStylesheets> {
                         PRESENTATIONAL_HINTS_CSS,
                     ),
                 ];
+                if !crate::svg::native_svg_enabled() {
+                    user_agent_stylesheets.push(parse_ua_stylesheet(
+                        shared_lock,
+                        "svg-rasterized.css",
+                        SVG_RASTERIZED_CSS,
+                    ));
+                }
 
                 let html_mode_stylesheet =
                     parse_ua_stylesheet(shared_lock, "html-mode.css", HTML_MODE_CSS);

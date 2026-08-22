@@ -46,7 +46,7 @@ use crate::layout_box_base::{IndependentFormattingContextLayoutResult, LayoutBox
 use crate::sizing::{
     ComputeInlineContentSizes, InlineContentSizesResult, LazySize, SizeConstraint,
 };
-use crate::svg::{SVGViewport, native_svg_enabled};
+use crate::svg::{self, NativeSVG, SVGViewport, native_svg_enabled};
 use crate::style_ext::{AspectRatio, Clamp, ComputedValuesExt, LayoutStyle};
 use crate::{ConstraintSpace, ContainingBlock};
 
@@ -153,6 +153,9 @@ pub(crate) enum ReplacedContentKind {
     SVGElement {
         vector_image: Option<VectorImage>,
         has_viewbox: bool,
+        /// The natively painted scene; see [`crate::svg`].
+        #[ignore_malloc_size_of = "kurbo outlines behind an Arc"]
+        native: Option<Arc<NativeSVG>>,
     },
     Audio,
 }
@@ -346,9 +349,12 @@ impl ReplacedContents {
             _ => unreachable!("SVG element can't contain a raster image."),
         });
 
+        let native = svg::build_native(node, viewport, &natural_size);
+
         (
             ReplacedContentKind::SVGElement {
                 vector_image,
+                native,
                 has_viewbox: svg_data.view_box.is_some(),
             },
             natural_size,
@@ -622,7 +628,12 @@ impl ReplacedContents {
             ReplacedContentKind::SVGElement {
                 vector_image,
                 has_viewbox,
+                native,
             } => {
+                if let Some(native) = native {
+                    return svg::make_fragments(layout_context, native, base, clip);
+                }
+
                 let Some(vector_image) = vector_image else {
                     return vec![];
                 };

@@ -29,6 +29,8 @@ use style_traits::DevicePixel;
 use uuid::Uuid;
 use webrender_api::units::{DeviceIntSize, DeviceSize};
 
+use crate::svg::image::{NativeSVGImages, PendingSVGPaint};
+
 pub(crate) type CachedImageOrError = Result<CachedImage, ResolveImageError>;
 
 pub(crate) struct LayoutContext<'a> {
@@ -137,6 +139,12 @@ pub(crate) struct ImageResolver {
 
     /// The current animation timeline value used to properly initialize animating images.
     pub animation_timeline_value: f64,
+
+    /// Compositor image keys for natively painted SVG; see [`crate::svg::image`].
+    pub native_svg_images: Arc<NativeSVGImages>,
+
+    /// SVG pixmaps rendered this reflow, awaiting upload by the layout thread.
+    pub pending_svg_paints: Mutex<Vec<PendingSVGPaint>>,
 }
 
 impl Drop for ImageResolver {
@@ -149,6 +157,7 @@ impl Drop for ImageResolver {
                     .lock()
                     .is_empty()
             );
+            assert!(self.pending_svg_paints.lock().is_empty());
         }
     }
 }

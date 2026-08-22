@@ -10,13 +10,11 @@
 //! self-overlapping path. All of that is geometry, so like [`super::render`]
 //! this is pure and pixel-free.
 //!
-//! What is *not* here is the `pointer-events` keyword set. SVG 2 defines
-//! `visiblePainted`, `visibleFill`, `visibleStroke`, `visible`, `painted`,
-//! `fill`, `stroke` and `all`, and Servo supports none of them: every one is
-//! behind `#[cfg(feature = "gecko")]` in stylo's `PointerEvents`, leaving
-//! Servo with only `auto` and `none`. So the region rules below are
-//! implemented and tested, but nothing can currently select between them from
-//! CSS. See `stylo-0002` in the patch series.
+//! The `pointer-events` keyword set needs `stylo-0002` in the patch series:
+//! SVG 2's `visiblePainted`, `visibleFill`, `visibleStroke`, `visible`,
+//! `painted`, `fill`, `stroke` and `all` are all `#[cfg(feature = "gecko")]`
+//! in upstream stylo, leaving Servo with `auto` and `none`. With that patch
+//! applied, [`regions_for`] maps the full set onto the rules below.
 //!
 //! <https://svgwg.org/svg2-draft/interact.html#PointerEventsProperty>
 
@@ -24,6 +22,25 @@ use kurbo::{Affine, BezPath, Cap, Join, Point, Shape as _, Stroke as KurboStroke
 
 use super::paint::{FillRule, LineCap, LineJoin, Stroke};
 use super::scene::{SVGGroup, SVGNode, SVGShape, SVGTree};
+
+/// `pointer-events`, mirrored locally.
+///
+/// stylo's `PointerEvents` is the source of truth; `resolve.rs` converts. The
+/// duplication buys the mapping table below being a pure function, which is
+/// where the actual subtlety lives.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum PointerEvents {
+    Auto,
+    None,
+    VisiblePainted,
+    VisibleFill,
+    VisibleStroke,
+    Visible,
+    Painted,
+    Fill,
+    Stroke,
+    All,
+}
 
 /// Which regions of a shape respond to pointer events.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -43,6 +60,42 @@ impl HitRegions {
         fill: false,
         stroke: false,
     };
+}
+
+/// The regions a shape exposes, per its computed `pointer-events` and
+/// `visibility`.
+///
+/// The keyword set splits along two axes: whether `visibility: hidden` content
+/// can still be hit (the `visible*` values say no), and whether a region has
+/// to be *painted* to be hit (the `*painted` values and `auto` say yes, so a
+/// `fill: none` shape is transparent to the pointer). The `fill`/`stroke`/
+/// `all` values ignore both and hit the geometry regardless — which is what
+/// makes an invisible `<rect>` usable as a hit target.
+pub(crate) fn regions_for(
+    pointer_events: PointerEvents,
+    visible: bool,
+    has_fill: bool,
+    has_stroke: bool,
+) -> HitRegions {
+    let (needs_visible, needs_paint, fill, stroke) = match pointer_events {
+        PointerEvents::None => return HitRegions::NONE,
+        // On SVG content `auto` is defined to behave as `visiblePainted`.
+        PointerEvents::Auto | PointerEvents::VisiblePainted => (true, true, true, true),
+        PointerEvents::VisibleFill => (true, false, true, false),
+        PointerEvents::VisibleStroke => (true, false, false, true),
+        PointerEvents::Visible => (true, false, true, true),
+        PointerEvents::Painted => (false, true, true, true),
+        PointerEvents::Fill => (false, false, true, false),
+        PointerEvents::Stroke => (false, false, false, true),
+        PointerEvents::All => (false, false, true, true),
+    };
+    if needs_visible && !visible {
+        return HitRegions::NONE;
+    }
+    HitRegions {
+        fill: fill && (!needs_paint || has_fill),
+        stroke: stroke && (!needs_paint || has_stroke),
+    }
 }
 
 /// The topmost shape in `tree` under `point`, which is in the same space the
@@ -165,7 +218,7 @@ const STROKE_TOLERANCE: f64 = 0.1;
 mod test {
     use kurbo::{Affine, Point};
 
-    use super::{HitRegions, hit_test};
+    use super::{HitRegions, PointerEvents, hit_test, regions_for};
     use crate::svg::geometry;
     use crate::svg::paint::{FillRule, Paint, Rgba, Stroke};
     use crate::svg::scene::{SVGGroup, SVGNode, SVGShape, SVGTree};
@@ -311,6 +364,45 @@ mod test {
         shape.transform = Affine::scale(0.);
         let scene = tree(vec![SVGNode::Shape(shape)]);
         assert_eq!(at(&scene, 0., 0.), None);
+    }
+
+    #[test]
+    fn pointer_events_maps_onto_regions() {
+        let painted = |events| regions_for(events, true, true, true);
+        // `auto` behaves as `visiblePainted` on SVG content.
+        assert_eq!(painted(PointerEvents::Auto), HitRegions::PAINTED);
+        assert_eq!(painted(PointerEvents::VisiblePainted), HitRegions::PAINTED);
+        assert_eq!(painted(PointerEvents::None), HitRegions::NONE);
+
+        // The fill/stroke split.
+        assert_eq!(
+            painted(PointerEvents::VisibleFill),
+            HitRegions { fill: true, stroke: false }
+        );
+        assert_eq!(
+            painted(PointerEvents::VisibleStroke),
+            HitRegions { fill: false, stroke: true }
+        );
+
+        // `visibility: hidden` kills the `visible*` values but not the rest.
+        assert_eq!(regions_for(PointerEvents::VisiblePainted, false, true, true), HitRegions::NONE);
+        assert_eq!(regions_for(PointerEvents::Visible, false, true, true), HitRegions::NONE);
+        assert_eq!(regions_for(PointerEvents::Painted, false, true, true), HitRegions::PAINTED);
+        assert_eq!(regions_for(PointerEvents::All, false, true, true), HitRegions::PAINTED);
+
+        // The `*painted` values need actual paint; `all`/`fill`/`stroke` do
+        // not, which is what makes an unpainted <rect> usable as a target.
+        assert_eq!(regions_for(PointerEvents::Auto, true, false, false), HitRegions::NONE);
+        assert_eq!(regions_for(PointerEvents::All, true, false, false), HitRegions::PAINTED);
+        assert_eq!(
+            regions_for(PointerEvents::Visible, true, false, false),
+            HitRegions::PAINTED
+        );
+        // `painted` with only a stroke exposes only the stroke.
+        assert_eq!(
+            regions_for(PointerEvents::Painted, true, false, true),
+            HitRegions { fill: false, stroke: true }
+        );
     }
 
     #[test]

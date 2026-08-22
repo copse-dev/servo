@@ -19,6 +19,7 @@ use layout_api::LayoutElement as _;
 use style::color::{AbsoluteColor, ColorSpace};
 use style::computed_values::stroke_linecap::T as StrokeLinecap;
 use style::computed_values::stroke_linejoin::T as StrokeLinejoin;
+use style::computed_values::pointer_events::T as StyloPointerEvents;
 use style::computed_values::visibility::T as Visibility;
 use style::properties::ComputedValues;
 use style::values::computed::{DProperty, Length, LengthPercentage};
@@ -30,6 +31,7 @@ use style::values::generics::length::{GenericLengthPercentageOrAuto, GenericSize
 use style::values::generics::svg::{SVGLength, SVGPaintKind, SVGStrokeDashArray};
 
 use super::geometry::{self, PathSegment};
+use super::hittest::PointerEvents;
 use super::paint::{FillRule, LineCap, LineJoin, Paint, PercentageBasis, Rgba, Stroke};
 use super::transform::parse_transform_list;
 use script::layout_dom::ServoLayoutElement;
@@ -89,10 +91,35 @@ pub(crate) fn shape(
     }
 }
 
-/// The element's own `transform` attribute, or `None` if it is malformed —
-/// which per spec means the element is rendered untransformed rather than not
-/// at all, so callers substitute the identity.
-pub(crate) fn transform(element: ServoLayoutElement<'_>) -> Affine {
+/// The element's own transform.
+///
+/// SVG 2 makes `transform` a presentation attribute for the CSS `transform`
+/// property, so the property wins where both are present. Servo does not
+/// synthesize that hint (see [`super::transform`]), so the two sources are
+/// consulted in cascade order by hand: the computed property first, falling
+/// back to parsing the attribute.
+///
+/// A malformed attribute yields the identity rather than dropping the element,
+/// which is what the spec asks for.
+pub(crate) fn transform(element: ServoLayoutElement<'_>, style: &ComputedValues) -> Affine {
+    let computed = &style.get_box().transform;
+    if !computed.0.is_empty() {
+        // A transform needing a reference box (percentage translations) or a
+        // third dimension has no meaning here, so those fall through to the
+        // attribute rather than being applied wrongly.
+        if let Ok((matrix, is_3d)) = computed.to_transform_3d_matrix(None) &&
+            !is_3d
+        {
+            return Affine::new([
+                matrix.m11 as f64,
+                matrix.m12 as f64,
+                matrix.m21 as f64,
+                matrix.m22 as f64,
+                matrix.m41 as f64,
+                matrix.m42 as f64,
+            ]);
+        }
+    }
     element
         .attribute_as_str(&ns!(), &local_name!("transform"))
         .and_then(parse_transform_list)
@@ -331,4 +358,23 @@ fn path_segments(data: &style::values::specified::svg_path::SVGPathData) -> Vec<
             _ => None,
         })
         .collect()
+}
+
+/// stylo's `pointer-events` to the local mirror in [`super::hittest`].
+///
+/// The SVG keywords only exist with `stylo-0002` applied; upstream stylo gates
+/// all of them behind `#[cfg(feature = "gecko")]`.
+pub(crate) fn pointer_events(style: &ComputedValues) -> PointerEvents {
+    match style.get_inherited_ui().pointer_events {
+        StyloPointerEvents::Auto => PointerEvents::Auto,
+        StyloPointerEvents::None => PointerEvents::None,
+        StyloPointerEvents::Visiblepainted => PointerEvents::VisiblePainted,
+        StyloPointerEvents::Visiblefill => PointerEvents::VisibleFill,
+        StyloPointerEvents::Visiblestroke => PointerEvents::VisibleStroke,
+        StyloPointerEvents::Visible => PointerEvents::Visible,
+        StyloPointerEvents::Painted => PointerEvents::Painted,
+        StyloPointerEvents::Fill => PointerEvents::Fill,
+        StyloPointerEvents::Stroke => PointerEvents::Stroke,
+        StyloPointerEvents::All => PointerEvents::All,
+    }
 }

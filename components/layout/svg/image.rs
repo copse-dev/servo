@@ -6,100 +6,86 @@
 //!
 //! The rasterization path never needed this: it hands a `data:` URL to the
 //! image cache, which rasterizes with resvg and registers the result. The
-//! native path paints in layout, so layout has to own the `ImageKey` — the
-//! same thing canvas, WebGL and WebGPU already do through `CrossProcessPaintApi`.
+//! native path paints in layout, so layout has to own the `ImageKey`.
 //!
-//! Keys are cached per node and reused. A key is only re-uploaded when the
+//! # Why this is split in two
+//!
+//! `CrossProcessPaintApi` holds `Cell`s and is therefore `!Sync`, while
+//! `LayoutContext` must be `Sync` because layout runs in parallel. So the
+//! upload cannot happen where the pixels are produced. It is split along that
+//! line:
+//!
+//! * **Allocation and rendering** happen during fragment construction, on
+//!   whatever layout thread got there. Neither needs the paint API — keys come
+//!   from [`ImageCache::get_image_key`], which pops a pre-filled pool and only
+//!   falls back to IPC when it is empty, and rendering is pure.
+//! * **Upload** is queued and drained on the layout thread between tree
+//!   building and display-list construction, which is the same shape as the
+//!   existing `pending_rasterization_images` queue.
+//!
+//! Because the key is allocated up front rather than at upload time, the
+//! fragment carries a real key on the first frame — no blank paint followed by
+//! a second reflow, which is how the rasterization path behaves.
+//!
+//! Keys are cached per node and reused. An upload is queued only when the
 //! scene's content hash or its device size changes, so a reflow that does not
-//! touch an SVG costs nothing, and an animating one costs exactly one upload
+//! touch an SVG costs nothing and an animating one costs exactly one upload
 //! per changed frame.
-//!
-//! # Not wired up yet, and why
-//!
-//! This cannot be reached from `LayoutContext`. `CrossProcessPaintApi` holds
-//! `Cell`s and so is `!Sync`, while `LayoutContext` must be `Sync` because
-//! layout runs in parallel — putting one inside the other fails to compile
-//! with `Cell<u32> cannot be shared between threads safely` at every
-//! parallel-layout call site. So an image key cannot be minted or uploaded
-//! from the code that builds fragments, which is where the used size (and
-//! therefore the pixmap size) is first known.
-//!
-//! Rendering itself is fine in parallel: `render` is pure and touches nothing
-//! shared. Only the registration has to happen on the layout thread. Three
-//! ways out, in increasing order of cost:
-//!
-//! 1. Render during fragment construction, queue `(node, pixmap)` on a
-//!    `Mutex<Vec<_>>` in `ImageResolver`, and drain it on the layout thread
-//!    between tree building and display-list construction — the point where
-//!    `LayoutThread` still owns `paint_api` and the key is still needed. This
-//!    is the same shape as the existing `pending_rasterization_images` queue,
-//!    so it follows precedent rather than inventing a mechanism. The fragment
-//!    has to reference the node rather than carry the key, so the display-list
-//!    builder can look the key up after the drain.
-//! 2. Carry the `SVGTree` on the fragment and render *and* register during
-//!    display-list construction, which is serial and on the layout thread.
-//!    Simplest control flow, but it needs a new `Fragment` variant, and every
-//!    exhaustive match over `Fragment` then has to grow an arm.
-//! 3. Make `CrossProcessPaintApi` `Sync`. Smallest call-site change and the
-//!    largest blast radius; an upstream decision, not one to take here.
-//!
-//! Option 1 is the recommendation. It is left undone deliberately: it is a
-//! design choice with consequences for the fragment tree, and there is no way
-//! to validate the resulting frame timing without measuring it.
 
 use std::collections::HashMap;
-use std::collections::hash_map::Entry as MapEntry;
 
 use kurbo::Affine;
-
+use net_traits::image_cache::ImageCache;
 use paint_api::{CrossProcessPaintApi, SerializableImageData};
 use parking_lot::Mutex;
 use servo_base::generic_channel::GenericSharedMemory;
-use servo_base::id::WebViewId;
 use style::dom::OpaqueNode;
 use webrender_api::units::DeviceIntSize;
-use webrender_api::{
-    ImageDescriptor, ImageDescriptorFlags, ImageFormat, ImageKey,
-};
+use webrender_api::{ImageDescriptor, ImageDescriptorFlags, ImageFormat, ImageKey};
 
 use super::render;
 use super::scene::{SVGTree, content_hash};
 
 /// What was registered for a node last time.
+#[derive(Clone, Copy)]
 struct Registration {
     key: ImageKey,
     size: (u16, u16),
     hash: u64,
 }
 
-/// Owns the compositor image keys for natively painted SVG.
+/// An upload waiting to be handed to the compositor on the layout thread.
+pub(crate) struct PendingSVGPaint {
+    key: ImageKey,
+    descriptor: ImageDescriptor,
+    data: SerializableImageData,
+    /// Whether the compositor has seen this key before, which decides between
+    /// `add_image` and `update_image`.
+    is_new: bool,
+}
+
+/// Compositor image keys for natively painted SVG.
+///
+/// Held by the `LayoutThread` rather than by `ImageResolver`, which is rebuilt
+/// every reflow: the whole point is to reuse a key across reflows instead of
+/// re-uploading unchanged pixels.
+#[derive(Default)]
 pub(crate) struct NativeSVGImages {
-    paint_api: CrossProcessPaintApi,
-    webview_id: WebViewId,
     registrations: Mutex<HashMap<OpaqueNode, Registration>>,
 }
 
 impl NativeSVGImages {
-    pub(crate) fn new(paint_api: CrossProcessPaintApi, webview_id: WebViewId) -> Self {
-        Self {
-            paint_api,
-            webview_id,
-            registrations: Mutex::new(HashMap::new()),
-        }
-    }
-
-    /// Renders `tree` at `size` device pixels and returns a key the display
-    /// list can reference, reusing the previous upload when nothing changed.
+    /// Renders `tree` if it changed and returns the key the display list
+    /// should reference, queueing any upload onto `pending`.
     ///
-    /// `base` is the user-space-to-device transform: the viewport's
-    /// `viewBox` mapping composed with the device pixel ratio.
-    ///
-    /// Returns `None` for a zero-sized box, and if the compositor declines to
-    /// mint a key — in which case the caller paints nothing rather than
-    /// falling back to a stale image at the wrong size.
+    /// Returns `None` for a zero-sized box, and when the image cache cannot
+    /// supply a key — in which case the caller paints nothing rather than
+    /// showing a stale image at the wrong size.
     pub(crate) fn image_key_for(
         &self,
         node: OpaqueNode,
+        image_cache: &dyn ImageCache,
+        pending: &Mutex<Vec<PendingSVGPaint>>,
         tree: &SVGTree,
         size: DeviceIntSize,
         base: Affine,
@@ -108,50 +94,64 @@ impl NativeSVGImages {
         let height = u16::try_from(size.height).ok().filter(|height| *height > 0)?;
         let hash = content_hash(tree);
 
-        let mut registrations = self.registrations.lock();
-        match registrations.entry(node) {
-            MapEntry::Occupied(mut occupied) => {
-                let registration = occupied.get_mut();
-                if registration.size == (width, height) && registration.hash == hash {
-                    return Some(registration.key);
-                }
-                let pixmap = render::render(tree, width, height, base);
-                self.paint_api.update_image(
-                    registration.key,
-                    descriptor(width, height),
-                    image_data(&pixmap),
-                    None,
-                );
-                registration.size = (width, height);
-                registration.hash = hash;
-                Some(registration.key)
+        // Nothing changed: reuse the key and skip both the render and the
+        // upload. This is the common case on any reflow that did not touch
+        // this SVG.
+        let existing = self.registrations.lock().get(&node).copied();
+        if let Some(registration) = existing &&
+            registration.size == (width, height) &&
+            registration.hash == hash
+        {
+            return Some(registration.key);
+        }
+
+        // Render outside the lock: this is the expensive part, and holding a
+        // registry-wide mutex across it would serialize SVG painting across
+        // all layout threads. A given node is laid out at most once per pass,
+        // so two threads cannot be here for the same node at the same time.
+        let key = match existing {
+            Some(registration) => registration.key,
+            None => image_cache.get_image_key()?,
+        };
+        let pixmap = render::render(tree, width, height, base);
+
+        self.registrations.lock().insert(
+            node,
+            Registration {
+                key,
+                size: (width, height),
+                hash,
             },
-            MapEntry::Vacant(vacant) => {
-                let key = self.paint_api.generate_image_key_blocking(self.webview_id)?;
-                let pixmap = render::render(tree, width, height, base);
-                self.paint_api.add_image(
-                    key,
-                    descriptor(width, height),
-                    image_data(&pixmap),
-                    false,
-                );
-                vacant.insert(Registration {
-                    key,
-                    size: (width, height),
-                    hash,
-                });
-                Some(key)
-            },
+        );
+        pending.lock().push(PendingSVGPaint {
+            key,
+            descriptor: descriptor(width, height),
+            data: SerializableImageData::Raw(GenericSharedMemory::from_vec(
+                pixmap.data_as_u8_slice().to_vec(),
+            )),
+            is_new: existing.is_none(),
+        });
+        Some(key)
+    }
+
+    /// Hands queued uploads to the compositor. Must run on the layout thread,
+    /// which is the only place `CrossProcessPaintApi` can be touched, and
+    /// before the display list is sent so the images exist when it is drawn.
+    pub(crate) fn flush(paint_api: &CrossProcessPaintApi, pending: Vec<PendingSVGPaint>) {
+        for paint in pending {
+            if paint.is_new {
+                paint_api.add_image(paint.key, paint.descriptor, paint.data, false);
+            } else {
+                paint_api.update_image(paint.key, paint.descriptor, paint.data, None);
+            }
         }
     }
-}
 
-impl Drop for NativeSVGImages {
-    fn drop(&mut self) {
-        // The keys outlive this layout pass in the compositor, so they have
-        // to be handed back explicitly or every reflow leaks one per SVG.
-        for registration in self.registrations.lock().values() {
-            self.paint_api.delete_image(registration.key);
+    /// Releases every key back to the compositor. Called when the layout
+    /// thread goes away; without it each pipeline leaks one key per SVG.
+    pub(crate) fn release_all(&self, paint_api: &CrossProcessPaintApi) {
+        for registration in self.registrations.lock().drain() {
+            paint_api.delete_image(registration.1.key);
         }
     }
 }
@@ -162,16 +162,10 @@ fn descriptor(width: u16, height: u16) -> ImageDescriptor {
         height as i32,
         ImageFormat::RGBA8,
         // Never opaque: an SVG only covers the pixels its shapes cover, and
-        // marking it opaque would let WebRender skip blending and paint the
-        // uncovered pixels as black.
+        // claiming otherwise would let WebRender skip blending and paint the
+        // uncovered pixels black. vello_cpu's `Pixmap` is premultiplied
+        // RGBA8, which is exactly what `ImageFormat::RGBA8` means here, so the
+        // bytes go across untouched.
         ImageDescriptorFlags::empty(),
     )
-}
-
-/// vello_cpu's `Pixmap` is premultiplied RGBA8, which is exactly WebRender's
-/// `ImageFormat::RGBA8`, so the bytes go across untouched.
-fn image_data(pixmap: &vello_cpu::Pixmap) -> SerializableImageData {
-    SerializableImageData::Raw(GenericSharedMemory::from_vec(
-        pixmap.data_as_u8_slice().to_vec(),
-    ))
 }
