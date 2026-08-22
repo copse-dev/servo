@@ -22,7 +22,7 @@ use super::paint::{
     self, FillRule, Gradient, GradientGeometry, GradientUnits, LineCap, LineJoin, Paint, Rgba,
     SpreadMethod, Stroke,
 };
-use super::scene::{SVGGroup, SVGNode, SVGShape, SVGTree};
+use super::scene::{SVGGroup, SVGNode, SVGShape, SVGTextRun, SVGTree};
 
 /// Paints a tree into a new pixmap of `width` x `height` device pixels.
 ///
@@ -36,14 +36,19 @@ pub(crate) fn render(tree: &SVGTree, width: u16, height: u16, base: Affine) -> P
     let mut resources = Resources::new();
     let mut pixmap = Pixmap::new(width, height);
 
-    paint_group(&mut context, &tree.root, base);
+    paint_group(&mut context, &mut resources, &tree.root, base);
 
     context.flush();
     context.render_to_pixmap(&mut resources, &mut pixmap);
     pixmap
 }
 
-fn paint_group(context: &mut RenderContext, group: &SVGGroup, parent_transform: Affine) {
+fn paint_group(
+    context: &mut RenderContext,
+    resources: &mut Resources,
+    group: &SVGGroup,
+    parent_transform: Affine,
+) {
     let transform = parent_transform * group.transform;
 
     // Group opacity composites the group as a whole, so it needs a layer:
@@ -63,9 +68,47 @@ fn paint_group(context: &mut RenderContext, group: &SVGGroup, parent_transform: 
 
     for child in &group.children {
         match child {
-            SVGNode::Group(child) => paint_group(context, child, transform),
+            SVGNode::Group(child) => paint_group(context, resources, child, transform),
             SVGNode::Shape(shape) => paint_shape(context, shape, transform),
+            SVGNode::Text(text) => paint_text(context, resources, text, transform),
         }
+    }
+
+    if needs_layer {
+        context.pop_layer();
+    }
+}
+
+fn paint_text(
+    context: &mut RenderContext,
+    resources: &mut Resources,
+    text: &SVGTextRun,
+    parent_transform: Affine,
+) {
+    let Some((paint, rule)) = &text.fill else {
+        return;
+    };
+    let transform = parent_transform * text.transform;
+    context.set_transform(transform);
+
+    let needs_layer = text.clip.is_some();
+    if needs_layer {
+        context.push_layer(
+            text.clip.as_ref(),
+            Some(BlendMode::default()),
+            Some(text.opacity),
+            None,
+            None,
+        );
+    }
+    let alpha = if needs_layer { 1. } else { text.opacity };
+
+    if let Some((paint, _)) = to_paint(&paint.clone().multiply_alpha(alpha), text.run.bounds()) {
+        context.set_fill_rule(match rule {
+            FillRule::NonZero => Fill::NonZero,
+            FillRule::EvenOdd => Fill::EvenOdd,
+        });
+        text.run.paint(context, resources, paint);
     }
 
     if needs_layer {

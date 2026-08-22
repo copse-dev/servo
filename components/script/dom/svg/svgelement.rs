@@ -387,6 +387,22 @@ impl<'dom> LayoutDom<'dom, SVGElement> {
         );
 
         // Parse geometry attributes based on element type
+        // Text placement. `text-anchor` decides which part of a run lands on
+        // the element's `x`/`y`, and `dominant-baseline` which part lands on
+        // its baseline; without them a centred label is drawn left-aligned.
+        self.parse_svg_attribute(
+            &parser_context,
+            "text-anchor",
+            longhands::text_anchor::parse_declared,
+            push,
+        );
+        self.parse_svg_attribute(
+            &parser_context,
+            "dominant-baseline",
+            longhands::dominant_baseline::parse_declared,
+            push,
+        );
+
         // `clip-path` is a presentation attribute like the paint properties,
         // so mapping it here is what makes `clip-path="url(#id)"` reach the
         // cascade; without it the computed value stays `none` and the

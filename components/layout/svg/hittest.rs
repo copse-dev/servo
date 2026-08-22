@@ -133,6 +133,21 @@ fn visit_group(
                     *hit = Some(current);
                 }
             },
+            SVGNode::Text(text) => {
+                // Text hit-tests against its ink bounds rather than its glyph
+                // outlines, which is what the spec's `pointer-events: fill`
+                // means for a text run.
+                let current = *index;
+                *index += 1;
+                let combined = transform * text.transform;
+                if regions.fill &&
+                    text.fill.is_some() &&
+                    invert(combined)
+                        .is_some_and(|inverse| text.run.bounds().contains(inverse * point))
+                {
+                    *hit = Some(current);
+                }
+            },
         }
     }
 }

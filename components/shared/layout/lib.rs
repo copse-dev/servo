@@ -205,6 +205,9 @@ pub struct SVGGeometry {
     pub height: f32,
     /// Total path length in user units, for `getTotalLength`.
     pub total_length: f32,
+    /// Advance width of an SVG text element, for `getComputedTextLength`.
+    /// Zero for everything that is not text.
+    pub text_length: f32,
 }
 
 /// A point-in-shape question, for `isPointInFill`/`isPointInStroke`.

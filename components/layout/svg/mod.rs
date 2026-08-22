@@ -35,6 +35,7 @@ pub(crate) mod pservers;
 pub(crate) mod render;
 pub(crate) mod resolve;
 pub(crate) mod scene;
+pub(crate) mod text;
 pub(crate) mod transform;
 pub(crate) mod tree;
 pub(crate) mod viewbox;

@@ -349,7 +349,8 @@ impl ReplacedContents {
             _ => unreachable!("SVG element can't contain a raster image."),
         });
 
-        let native = svg::integration::build_native(node, viewport, &natural_size);
+        let native =
+            svg::integration::build_native(node, viewport, &natural_size, &context.font_context);
 
         (
             ReplacedContentKind::SVGElement {

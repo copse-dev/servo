@@ -35,6 +35,7 @@ pub(crate) fn build_native(
     node: ServoLayoutNode<'_>,
     viewport: SVGViewport,
     natural_size: &NaturalSizes,
+    font_context: &fonts::FontContext,
 ) -> Option<Arc<NativeSVG>> {
     native_svg_enabled().then(|| {
         let user_space = match viewport.view_box {
@@ -45,7 +46,7 @@ pub(crate) fn build_native(
             ),
         };
         Arc::new(NativeSVG {
-            tree: tree::build(node, user_space),
+            tree: tree::build(node, user_space, font_context),
             viewport,
         })
     })
@@ -170,17 +171,22 @@ pub(crate) unsafe fn rendering_type_in_native_subtree(
 /// from the script thread with no layout workers running. `Layout::query_*`
 /// satisfies that.
 #[expect(unsafe_code)]
-pub(crate) unsafe fn svg_geometry(node: ServoLayoutNode<'_>) -> Option<layout_api::SVGGeometry> {
+pub(crate) unsafe fn svg_geometry(
+    node: ServoLayoutNode<'_>,
+    font_context: &fonts::FontContext,
+) -> Option<layout_api::SVGGeometry> {
     // Percentage geometry resolves against the nearest viewport, so the basis
     // has to come from the enclosing `<svg>`, not from this element.
     let basis = unsafe { enclosing_viewport_basis(node) }?;
-    let (bounds, total_length) = unsafe { bounds_of(node, basis) }?;
+    let (bounds, total_length, text_length) =
+        unsafe { bounds_of(node, basis, font_context) }?;
     Some(layout_api::SVGGeometry {
         x: bounds.x0 as f32,
         y: bounds.y0 as f32,
         width: bounds.width() as f32,
         height: bounds.height() as f32,
         total_length: total_length as f32,
+        text_length: text_length as f32,
     })
 }
 
@@ -199,22 +205,31 @@ pub(crate) unsafe fn svg_geometry(node: ServoLayoutNode<'_>) -> Option<layout_ap
 unsafe fn bounds_of(
     node: ServoLayoutNode<'_>,
     basis: super::paint::PercentageBasis,
-) -> Option<(kurbo::Rect, f64)> {
+    font_context: &fonts::FontContext,
+) -> Option<(kurbo::Rect, f64, f64)> {
     use kurbo::Shape as _;
     use layout_api::{LayoutElement as _, LayoutNode as _};
+    use web_atoms::local_name;
 
     let element = node.as_element()?;
     let style = tree::primary_style(element)?;
 
+    let name = element.local_name();
+    if *name == local_name!("text") || *name == local_name!("tspan") {
+        let measured = super::text::measure(node, element, &style, font_context, basis)?;
+        return Some((measured.bounds(), 0., measured.advance));
+    }
+
     if let Some(path) = super::resolve::shape(element, &style, basis) {
         // `getTotalLength` is only defined on geometry elements, but the
         // perimeter of any shape is well defined, so it is always reported.
-        return Some((path.bounding_box(), path.perimeter(0.01)));
+        return Some((path.bounding_box(), path.perimeter(0.01), 0.));
     }
 
     let mut union: Option<kurbo::Rect> = None;
     for child in node.dom_children() {
-        let Some((child_bounds, _)) = (unsafe { bounds_of(child, basis) }) else {
+        let Some((child_bounds, _, _)) = (unsafe { bounds_of(child, basis, font_context) })
+        else {
             continue;
         };
         // Each child's box is reported in the child's space; bring it into
@@ -233,7 +248,7 @@ unsafe fn bounds_of(
             None => transformed,
         });
     }
-    union.map(|bounds| (bounds, 0.))
+    union.map(|bounds| (bounds, 0., 0.))
 }
 
 /// The percentage basis of the `<svg>` viewport enclosing `node`.

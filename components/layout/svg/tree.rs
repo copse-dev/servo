@@ -37,7 +37,11 @@ use super::resolve;
 /// `user_space_size` is the viewBox's size when there is one — inside a
 /// viewBox, percentages resolve against it, not against the CSS box — and the
 /// element's natural size otherwise.
-pub(crate) fn build(svg_root: ServoLayoutNode<'_>, user_space_size: (f64, f64)) -> SVGTree {
+pub(crate) fn build(
+    svg_root: ServoLayoutNode<'_>,
+    user_space_size: (f64, f64),
+    font_context: &fonts::FontContext,
+) -> SVGTree {
     let basis = PercentageBasis::for_viewport(user_space_size.0, user_space_size.1);
     // One scan of the subtree up front, so a shape referencing a gradient does
     // not have to search for it. Skipped entirely when there are none.
@@ -45,6 +49,7 @@ pub(crate) fn build(svg_root: ServoLayoutNode<'_>, user_space_size: (f64, f64)) 
     let context = BuildContext {
         basis,
         paint_servers,
+        font_context,
     };
     let mut root = SVGGroup {
         transform: Affine::IDENTITY,
@@ -57,9 +62,10 @@ pub(crate) fn build(svg_root: ServoLayoutNode<'_>, user_space_size: (f64, f64)) 
 }
 
 /// What the walk needs at every node.
-pub(crate) struct BuildContext<'dom> {
+pub(crate) struct BuildContext<'dom, 'font> {
     pub basis: PercentageBasis,
     pub paint_servers: PaintServers<'dom>,
+    pub font_context: &'font fonts::FontContext,
 }
 
 /// How deep `<use>` may nest before the walk gives up.
@@ -71,7 +77,7 @@ const MAX_USE_DEPTH: usize = 8;
 
 fn append_children<'dom>(
     parent: ServoLayoutNode<'dom>,
-    context: &BuildContext<'dom>,
+    context: &BuildContext<'dom, '_>,
     use_depth: usize,
     out: &mut Vec<SVGNode>,
 ) {
@@ -94,7 +100,7 @@ fn build_node<'dom>(
     node: ServoLayoutNode<'dom>,
     element: ServoLayoutElement<'dom>,
     style: &ComputedValues,
-    context: &BuildContext<'dom>,
+    context: &BuildContext<'dom, '_>,
     use_depth: usize,
 ) -> Option<SVGNode> {
     let basis = context.basis;
@@ -119,6 +125,15 @@ fn build_node<'dom>(
             *name == local_name!("mask") ||
             *name == local_name!("marker")
     ) {
+        return None;
+    }
+
+    if *name == local_name!("text") {
+        return build_text(node, element, style, context);
+    }
+    // A `<tspan>` contributes its text to the enclosing `<text>`, which
+    // measures the run as a whole, so it is not a node of its own.
+    if *name == local_name!("tspan") {
         return None;
     }
 
@@ -213,6 +228,46 @@ fn build_node<'dom>(
     (shape.fill.is_some() || shape.stroke.is_some()).then_some(SVGNode::Shape(shape))
 }
 
+/// `<text>`: a single shaped run, positioned by `x`/`y` and `text-anchor`.
+fn build_text<'dom>(
+    node: ServoLayoutNode<'dom>,
+    element: ServoLayoutElement<'dom>,
+    style: &ComputedValues,
+    context: &BuildContext<'dom, '_>,
+) -> Option<SVGNode> {
+    if !resolve::is_visible(style) {
+        return None;
+    }
+    let opacity = resolve::opacity(style);
+    if opacity == 0. {
+        return None;
+    }
+    let basis = context.basis;
+    let measured = super::text::measure(node, element, style, context.font_context, basis)?;
+
+    let current_color = style.get_inherited_text().clone_color();
+    let (fill_paint, fill_rule) = resolve::fill(style, &current_color, &context.paint_servers);
+    if !fill_paint.is_visible() {
+        return None;
+    }
+    let hash_key = super::text::hash_key(&measured);
+    let bounds = measured.bounds();
+    let clip = match resolve::clip_path(style, &context.paint_servers, basis, bounds) {
+        Some(resolve::ClipResolution::ClipEverything) => return None,
+        Some(resolve::ClipResolution::Path(path)) => Some(path),
+        None => None,
+    };
+
+    Some(SVGNode::Text(super::scene::SVGTextRun {
+        run: std::sync::Arc::new(measured),
+        transform: resolve::transform(element, style, basis),
+        opacity,
+        fill: Some((fill_paint, fill_rule)),
+        clip,
+        hash_key,
+    }))
+}
+
 /// `<use>`: renders the element its `href` names, as if it had been placed
 /// here.
 ///
@@ -229,7 +284,7 @@ fn build_use<'dom>(
     node: ServoLayoutNode<'dom>,
     element: ServoLayoutElement<'dom>,
     style: &ComputedValues,
-    context: &BuildContext<'dom>,
+    context: &BuildContext<'dom, '_>,
     use_depth: usize,
 ) -> Option<SVGNode> {
     if use_depth >= MAX_USE_DEPTH {

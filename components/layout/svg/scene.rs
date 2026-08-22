@@ -34,6 +34,38 @@ pub(crate) struct SVGGroup {
 pub(crate) enum SVGNode {
     Group(SVGGroup),
     Shape(SVGShape),
+    Text(SVGTextRun),
+}
+
+/// Painting a shaped text run.
+///
+/// A trait rather than a concrete type so this module stays free of the font
+/// machinery: the shaped glyphs and their `FontRef` live in
+/// [`super::text`], which is stylo- and DOM-coupled, while everything here
+/// and in [`super::render`] remains testable without building Servo.
+pub(crate) trait PaintText: std::fmt::Debug + Send + Sync {
+    /// Paints the run at the origin of the current transform.
+    fn paint(
+        &self,
+        context: &mut vello_cpu::RenderContext,
+        resources: &mut vello_cpu::Resources,
+        paint: vello_cpu::PaintType,
+    );
+    /// The run's ink bounds, for hit testing and `getBBox`.
+    fn bounds(&self) -> kurbo::Rect;
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct SVGTextRun {
+    #[allow(clippy::type_complexity)]
+    pub run: std::sync::Arc<dyn PaintText>,
+    pub transform: Affine,
+    pub opacity: f32,
+    pub fill: Option<(Paint, FillRule)>,
+    pub clip: Option<BezPath>,
+    /// Distinguishes runs for the content hash; the glyphs themselves are not
+    /// cheap to hash and the text's own identity is enough.
+    pub hash_key: u64,
 }
 
 #[derive(Clone, Debug)]
@@ -58,6 +90,7 @@ impl SVGTree {
             group.children.iter().all(|child| match child {
                 SVGNode::Group(group) => group_is_empty(group),
                 SVGNode::Shape(shape) => shape.fill.is_none() && shape.stroke.is_none(),
+                SVGNode::Text(text) => text.fill.is_none(),
             })
         }
         group_is_empty(&self.root)
@@ -92,6 +125,21 @@ fn hash_group(group: &SVGGroup, hasher: &mut impl Hasher) {
             SVGNode::Shape(shape) => {
                 1u8.hash(hasher);
                 hash_shape(shape, hasher);
+            },
+            SVGNode::Text(text) => {
+                2u8.hash(hasher);
+                text.hash_key.hash(hasher);
+                hash_affine(&text.transform, hasher);
+                text.opacity.to_bits().hash(hasher);
+                hash_optional_path(&text.clip, hasher);
+                match &text.fill {
+                    None => 0u8.hash(hasher),
+                    Some((paint, rule)) => {
+                        1u8.hash(hasher);
+                        hash_paint(paint, hasher);
+                        rule.hash(hasher);
+                    },
+                }
             },
         }
     }

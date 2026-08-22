@@ -483,7 +483,7 @@ impl Layout for LayoutThread {
             // Safety: a synchronous script query, so no layout workers run.
             #[expect(unsafe_code)]
             unsafe {
-                crate::svg::integration::svg_geometry(node)
+                crate::svg::integration::svg_geometry(node, &self.font_context)
             }
         })
     }
