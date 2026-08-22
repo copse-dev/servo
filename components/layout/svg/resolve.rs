@@ -298,6 +298,20 @@ impl AsLengthPercentage for NonNegative<LengthPercentage> {
     }
 }
 
+/// The `pathLength` attribute, if it is a valid number.
+///
+/// Not a CSS property in SVG 2, so it comes off the element rather than the
+/// cascade.
+pub(crate) fn path_length(element: ServoLayoutElement<'_>) -> Option<f64> {
+    element
+        .attribute_as_str(&ns!(), &local_name!("pathLength"))
+        .and_then(|value| {
+            let mut parser = super::number::NumberListParser::new(value);
+            let number = parser.next_number()?;
+            parser.at_end().then_some(number as f64)
+        })
+}
+
 /// A bare number attribute, defaulting to 0 as SVG's geometry attributes do.
 fn attribute_number(element: ServoLayoutElement<'_>, name: &LocalName) -> f64 {
     element

@@ -135,6 +135,30 @@ pub(crate) fn normalize_dash_array(values: &[f64]) -> Vec<f64> {
     values.to_vec()
 }
 
+/// The factor converting distances expressed in `pathLength` units into user
+/// units, per <https://svgwg.org/svg2-draft/paths.html#PathLengthAttribute>.
+///
+/// `pathLength` renormalizes every distance-along-path computation so the path
+/// is treated as being that long. It is what makes the standard "draw a line
+/// on" trick work: `pathLength="1"` with `stroke-dasharray: 1 1` is one dash
+/// covering the whole path and one gap of the same size, whatever the path's
+/// real length, so animating `stroke-dashoffset` from 1 to -1 sweeps it.
+///
+/// Ignoring it does not merely misplace the dashes, it changes their count:
+/// against a 100-unit path, `1 1` becomes fifty one-unit dashes rather than
+/// one. On a long path they go sub-pixel and read as a solid, slightly
+/// translucent stroke that never appears to move.
+///
+/// A zero or negative `pathLength` is an error and is ignored.
+pub(crate) fn path_length_scale(actual_length: f64, declared: Option<f64>) -> f64 {
+    match declared {
+        Some(declared) if declared > 0. && actual_length > 0. && actual_length.is_finite() => {
+            actual_length / declared
+        },
+        _ => 1.,
+    }
+}
+
 /// The three bases SVG resolves percentage lengths against, per
 /// <https://svgwg.org/svg2-draft/coords.html#Units>.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -215,6 +239,23 @@ mod test {
         assert_eq!(normalize_dash_array(&[0., 0.]), Vec::<f64>::new());
         assert_eq!(normalize_dash_array(&[]), Vec::<f64>::new());
         assert_eq!(normalize_dash_array(&[f64::NAN, 1.]), Vec::<f64>::new());
+    }
+
+    #[test]
+    fn path_length_rescales_dash_distances() {
+        use super::path_length_scale;
+
+        // A 100-unit path declared as 1 unit long: every dash distance is
+        // multiplied by 100, so `stroke-dasharray: 1 1` covers it exactly.
+        assert_eq!(path_length_scale(100., Some(1.)), 100.);
+        assert_eq!(path_length_scale(250., Some(100.)), 2.5);
+        // Absent, zero, negative or nonsensical values leave distances alone.
+        assert_eq!(path_length_scale(100., None), 1.);
+        assert_eq!(path_length_scale(100., Some(0.)), 1.);
+        assert_eq!(path_length_scale(100., Some(-5.)), 1.);
+        // A degenerate path cannot be renormalized either.
+        assert_eq!(path_length_scale(0., Some(1.)), 1.);
+        assert_eq!(path_length_scale(f64::INFINITY, Some(1.)), 1.);
     }
 
     #[test]

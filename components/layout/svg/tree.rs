@@ -15,14 +15,14 @@
 //! composites the group as a unit: flattening it into each child would let
 //! overlapping siblings show through one another.
 
-use kurbo::Affine;
+use kurbo::{Affine, Shape as _};
 use layout_api::LayoutElement as _;
 use layout_api::LayoutNode as _;
 use script::layout_dom::{ServoLayoutElement, ServoLayoutNode};
 use style::properties::ComputedValues;
 use web_atoms::local_name;
 
-use super::paint::PercentageBasis;
+use super::paint::{self, PercentageBasis};
 use super::scene::{SVGGroup, SVGNode, SVGShape, SVGTree};
 use super::resolve;
 
@@ -132,7 +132,23 @@ fn build_node(
     let path = resolve::shape(element, style, basis)?;
     let current_color = style.get_inherited_text().clone_color();
     let (fill_paint, fill_rule) = resolve::fill(style, &current_color);
-    let stroke = resolve::stroke(style, &current_color, basis);
+    let mut stroke = resolve::stroke(style, &current_color, basis);
+
+    // `pathLength` renormalizes distances along the path, which for painting
+    // means the dash pattern. Only measure the path when the attribute is
+    // actually present and there is a dash pattern to rescale — `perimeter`
+    // walks every segment.
+    if !stroke.dash_array.is_empty() &&
+        let Some(declared) = resolve::path_length(element)
+    {
+        let scale = paint::path_length_scale(path.perimeter(PERIMETER_ACCURACY), Some(declared));
+        if scale != 1. {
+            for dash in &mut stroke.dash_array {
+                *dash *= scale;
+            }
+            stroke.dash_offset *= scale;
+        }
+    }
 
     // A `<line>` has no interior, so it is never filled however `fill`
     // computes. A `<polyline>` is filled, as if its last point joined its
@@ -159,3 +175,7 @@ fn primary_style(element: ServoLayoutElement<'_>) -> Option<servo_arc::Arc<Compu
         .map(|style_data| style_data.element_data.borrow())
         .and_then(|data| data.styles.get_primary().cloned())
 }
+
+/// Arc-length accuracy for `pathLength`, in user units. The result only scales
+/// a dash pattern, so this is far tighter than it needs to be.
+const PERIMETER_ACCURACY: f64 = 0.01;
