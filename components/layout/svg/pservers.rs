@@ -2,8 +2,9 @@
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
-//! Collecting `<linearGradient>`, `<radialGradient>` and `<clipPath>`
-//! definitions.
+//! Collecting the elements that other elements refer to by id:
+//! `<linearGradient>`, `<radialGradient>`, `<clipPath>`, and anything a
+//! `<use>` might point at.
 //!
 //! A `fill="url(#id)"` has to find the element that id names, and layout has
 //! no document-wide id lookup — the same gap that stops `<use>` working. What
@@ -42,6 +43,9 @@ pub(crate) struct PaintServers<'dom> {
     /// `href`/`xlink:href` on each gradient, resolved after collection so a
     /// forward reference works.
     gradient_hrefs: HashMap<String, String>,
+    /// Every element carrying an id, for `<use>` to point at. Kept separate
+    /// from the typed maps above because a `<use>` may reference anything.
+    by_id: HashMap<String, ServoLayoutNode<'dom>>,
 }
 
 impl Default for PaintServers<'_> {
@@ -50,6 +54,7 @@ impl Default for PaintServers<'_> {
             gradients: HashMap::new(),
             clip_paths: HashMap::new(),
             gradient_hrefs: HashMap::new(),
+            by_id: HashMap::new(),
         }
     }
 }
@@ -119,6 +124,11 @@ impl<'dom> PaintServers<'dom> {
     fn visit(&mut self, node: ServoLayoutNode<'dom>) {
         for child in node.dom_children() {
             if let Some(element) = child.as_element() {
+                if let Some(id) = element.attribute_as_str(&ns!(), &local_name!("id")) {
+                    // First definition wins, matching how a document's id
+                    // lookup resolves duplicates.
+                    self.by_id.entry(id.to_owned()).or_insert(child);
+                }
                 let name = element.local_name();
                 if *name == local_name!("linearGradient") || *name == local_name!("radialGradient")
                 {
@@ -165,6 +175,12 @@ impl<'dom> PaintServers<'dom> {
     pub(crate) fn clip_path(&self, url: &str) -> Option<ClipPathDef<'dom>> {
         let fragment = url.rsplit_once('#').map(|(_, id)| id)?;
         self.clip_paths.get(&decode_fragment(fragment)).copied()
+    }
+
+    /// Resolves a `<use>` reference to the element it names.
+    pub(crate) fn element(&self, href: &str) -> Option<ServoLayoutNode<'dom>> {
+        let fragment = href.rsplit_once('#').map(|(_, id)| id)?;
+        self.by_id.get(&decode_fragment(fragment)).copied()
     }
 
     pub(crate) fn is_empty(&self) -> bool {
