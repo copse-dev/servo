@@ -26,6 +26,7 @@ use euclid::default::{Size2D, Transform2D};
 use servo_config::pref;
 
 pub(crate) mod geometry;
+pub(crate) mod hittest;
 pub(crate) mod number;
 pub(crate) mod paint;
 pub(crate) mod render;
