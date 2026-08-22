@@ -46,6 +46,7 @@ use crate::layout_box_base::{IndependentFormattingContextLayoutResult, LayoutBox
 use crate::sizing::{
     ComputeInlineContentSizes, InlineContentSizesResult, LazySize, SizeConstraint,
 };
+use crate::svg::{SVGViewport, native_svg_enabled};
 use crate::style_ext::{AspectRatio, Clamp, ComputedValuesExt, LayoutStyle};
 use crate::{ConstraintSpace, ContainingBlock};
 
@@ -271,10 +272,19 @@ impl ReplacedContents {
         let width = svg_data.width.and_then(attr_to_computed);
         let height = svg_data.height.and_then(attr_to_computed);
 
+        // `SVGElementData::ratio_from_view_box` parses `viewBox` with the
+        // integer parsers, so `viewBox="0 0 24.5 12.25"` contributes no
+        // intrinsic ratio at all. The native path parses SVG's number grammar
+        // instead, via the viewport it will also use to place the subtree.
+        let viewport = SVGViewport::new(
+            svg_data.view_box.map(|value| &**value),
+            svg_data.preserve_aspect_ratio.map(|value| &**value),
+        );
         let ratio = match (width, height) {
             (Some(width), Some(height)) if !width.is_zero() && !height.is_zero() => {
                 Some(width.px() / height.px())
             },
+            _ if native_svg_enabled() => viewport.aspect_ratio(),
             _ => svg_data.ratio_from_view_box(),
         };
 

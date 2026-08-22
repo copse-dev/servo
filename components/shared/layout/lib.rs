@@ -166,6 +166,7 @@ pub struct SVGElementData<'dom> {
     pub height: Option<&'dom AttrValue>,
     pub svg_id: Uuid,
     pub view_box: Option<&'dom AttrValue>,
+    pub preserve_aspect_ratio: Option<&'dom AttrValue>,
 }
 
 impl SVGElementData<'_> {

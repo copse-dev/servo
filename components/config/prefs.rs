@@ -320,6 +320,10 @@ pub struct Preferences {
     pub layout_css_ellipse_corners_enabled: bool,
     pub layout_css_progress_function_enabled: bool,
     pub layout_style_sharing_cache_enabled: bool,
+    /// Lay out and paint inline `<svg>` natively, instead of serializing the
+    /// subtree to a `data:` URL and rasterizing it as a replaced image.
+    // feature: Native SVG layout | #12973 | Web/SVG
+    pub layout_svg_native_enabled: bool,
     pub layout_threads: i64,
     /// The minimum number of parallelizable jobs required before turning on parallelism
     /// for a set of jobs.
@@ -559,6 +563,7 @@ impl Preferences {
             layout_css_progress_function_enabled: false,
             layout_grid_enabled: false,
             layout_style_sharing_cache_enabled: true,
+            layout_svg_native_enabled: false,
             // TODO(mrobinson): This should likely be based on the number of processors.
             layout_threads: 3,
             layout_parallelism_job_count_minimum: 4,
