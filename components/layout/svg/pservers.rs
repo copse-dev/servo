@@ -3,8 +3,8 @@
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
 //! Collecting the elements that other elements refer to by id:
-//! `<linearGradient>`, `<radialGradient>`, `<clipPath>`, and anything a
-//! `<use>` might point at.
+//! `<linearGradient>`, `<radialGradient>`, `<clipPath>`, `<marker>`, and
+//! anything a `<use>` might point at.
 //!
 //! A `fill="url(#id)"` has to find the element that id names, and layout has
 //! no document-wide id lookup — the same gap that stops `<use>` working. What
@@ -25,9 +25,11 @@ use layout_api::LayoutNode as _;
 use script::layout_dom::{ServoLayoutElement, ServoLayoutNode};
 use web_atoms::{LocalName, local_name, ns};
 
+use super::marker::{MarkerGeometry, MarkerUnits, Orient};
 use super::paint::{
     Gradient, GradientGeometry, GradientStop, GradientUnits, SpreadMethod, decode_fragment,
 };
+use super::viewbox::{PreserveAspectRatio, ViewBox};
 use super::transform::parse_transform_list;
 use super::tree;
 
@@ -46,6 +48,17 @@ pub(crate) struct PaintServers<'dom> {
     /// Every element carrying an id, for `<use>` to point at. Kept separate
     /// from the typed maps above because a `<use>` may reference anything.
     by_id: HashMap<String, ServoLayoutNode<'dom>>,
+    /// `<marker>` definitions: the node (whose children are the marker's
+    /// content, resolved lazily like a clip path's) plus the placement
+    /// attributes, parsed once here.
+    markers: HashMap<String, MarkerDef<'dom>>,
+}
+
+/// A collected `<marker>`.
+#[derive(Clone, Copy)]
+pub(crate) struct MarkerDef<'dom> {
+    pub node: ServoLayoutNode<'dom>,
+    pub geometry: MarkerGeometry,
 }
 
 impl Default for PaintServers<'_> {
@@ -55,6 +68,7 @@ impl Default for PaintServers<'_> {
             clip_paths: HashMap::new(),
             gradient_hrefs: HashMap::new(),
             by_id: HashMap::new(),
+            markers: HashMap::new(),
         }
     }
 }
@@ -145,6 +159,16 @@ impl<'dom> PaintServers<'dom> {
                         }
                         self.gradients.insert(id, std::sync::Arc::new(gradient));
                     }
+                } else if *name == local_name!("marker") &&
+                    let Some(id) = element.attribute_as_str(&ns!(), &local_name!("id"))
+                {
+                    self.markers.insert(
+                        id.to_owned(),
+                        MarkerDef {
+                            node: child,
+                            geometry: parse_marker_geometry(element),
+                        },
+                    );
                 } else if *name == local_name!("clipPath") &&
                     let Some(id) = element.attribute_as_str(&ns!(), &local_name!("id"))
                 {
@@ -183,8 +207,14 @@ impl<'dom> PaintServers<'dom> {
         self.by_id.get(&decode_fragment(fragment)).copied()
     }
 
+    /// Resolves a `marker-*: url(...)` reference.
+    pub(crate) fn marker(&self, url: &str) -> Option<MarkerDef<'dom>> {
+        let fragment = url.rsplit_once('#').map(|(_, id)| id)?;
+        self.markers.get(&decode_fragment(fragment)).copied()
+    }
+
     pub(crate) fn is_empty(&self) -> bool {
-        self.gradients.is_empty() && self.clip_paths.is_empty()
+        self.gradients.is_empty() && self.clip_paths.is_empty() && self.markers.is_empty()
     }
 }
 
@@ -288,4 +318,35 @@ fn collect_stops(gradient: ServoLayoutNode<'_>) -> Vec<GradientStop> {
         });
     }
     stops
+}
+
+/// <https://svgwg.org/svg2-draft/painting.html#MarkerElement>
+fn parse_marker_geometry(element: ServoLayoutElement<'_>) -> MarkerGeometry {
+    let number = |name: &LocalName, default: f64| {
+        element
+            .attribute_as_str(&ns!(), name)
+            .and_then(parse_coordinate)
+            .unwrap_or(default)
+    };
+    MarkerGeometry {
+        width: number(&local_name!("markerWidth"), 3.),
+        height: number(&local_name!("markerHeight"), 3.),
+        ref_x: number(&local_name!("refX"), 0.),
+        ref_y: number(&local_name!("refY"), 0.),
+        orient: element
+            .attribute_as_str(&ns!(), &local_name!("orient"))
+            .map(Orient::parse)
+            .unwrap_or_default(),
+        units: element
+            .attribute_as_str(&ns!(), &local_name!("markerUnits"))
+            .map(MarkerUnits::parse)
+            .unwrap_or_default(),
+        view_box: element
+            .attribute_as_str(&ns!(), &local_name!("viewBox"))
+            .and_then(ViewBox::parse),
+        preserve_aspect_ratio: element
+            .attribute_as_str(&ns!(), &local_name!("preserveAspectRatio"))
+            .map(PreserveAspectRatio::parse_or_default)
+            .unwrap_or_default(),
+    }
 }

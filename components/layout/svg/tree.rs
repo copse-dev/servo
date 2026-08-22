@@ -217,6 +217,20 @@ fn build_node<'dom>(
         Some(resolve::ClipResolution::Path(path)) => Some(path),
         None => None,
     };
+    // Markers apply to the four vertex-bearing shapes only, and they render
+    // even when the shape itself paints nothing — an invisible path with an
+    // arrowhead is a legitimate way to draw just the arrowhead.
+    let markable = *name == local_name!("path") ||
+        *name == local_name!("line") ||
+        *name == local_name!("polyline") ||
+        *name == local_name!("polygon");
+    let marker_defs = if markable {
+        resolve::markers(style, &context.paint_servers)
+    } else {
+        [None, None, None]
+    };
+    let stroke_width = stroke.width;
+
     let shape = SVGShape {
         path,
         transform,
@@ -225,7 +239,61 @@ fn build_node<'dom>(
         stroke: stroke.is_visible().then_some(stroke),
         clip,
     };
-    (shape.fill.is_some() || shape.stroke.is_some()).then_some(SVGNode::Shape(shape))
+    let shape_visible = shape.fill.is_some() || shape.stroke.is_some();
+
+    if marker_defs.iter().all(Option::is_none) {
+        return shape_visible.then_some(SVGNode::Shape(shape));
+    }
+
+    // The markers share the shape's transform, so both go inside one group
+    // carrying it; the shape's own transform slot goes back to the identity.
+    let group_transform = shape.transform;
+    let mut children = Vec::new();
+    let positions = super::marker::positions(&shape.path);
+    if shape_visible {
+        children.push(SVGNode::Shape(SVGShape {
+            transform: Affine::IDENTITY,
+            ..shape
+        }));
+    }
+    for position in &positions {
+        let definition = match position.kind {
+            super::marker::MarkerKind::Start => marker_defs[0],
+            super::marker::MarkerKind::Mid => marker_defs[1],
+            super::marker::MarkerKind::End => marker_defs[2],
+        };
+        let Some(definition) = definition else {
+            continue;
+        };
+        let Some((placement, clip_rect)) = definition.geometry.place(position, stroke_width)
+        else {
+            continue;
+        };
+        let mut content = Vec::new();
+        append_children(definition.node, context, use_depth + 1, &mut content);
+        if content.is_empty() {
+            continue;
+        }
+        let marker_opacity = definition
+            .node
+            .as_element()
+            .and_then(primary_style)
+            .map_or(1., |marker_style| resolve::opacity(&marker_style));
+        children.push(SVGNode::Group(SVGGroup {
+            transform: placement,
+            opacity: marker_opacity,
+            clip: Some(clip_rect.to_path(0.1)),
+            children: content,
+        }));
+    }
+    (!children.is_empty()).then(|| {
+        SVGNode::Group(SVGGroup {
+            transform: group_transform,
+            opacity: 1.,
+            clip: None,
+            children,
+        })
+    })
 }
 
 /// `<text>`: a single shaped run, positioned by `x`/`y` and `text-anchor`.

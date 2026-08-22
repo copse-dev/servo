@@ -30,6 +30,7 @@ pub(crate) mod geometry;
 pub(crate) mod hittest;
 pub(crate) mod integration;
 pub(crate) mod image;
+pub(crate) mod marker;
 pub(crate) mod number;
 pub(crate) mod paint;
 pub(crate) mod pservers;

@@ -388,6 +388,27 @@ impl<'dom> LayoutDom<'dom, SVGElement> {
         );
 
         // Parse geometry attributes based on element type
+        // Vertex markers — arrowheads and their kin. The `marker` shorthand
+        // is not a presentation attribute; only the three longhands are.
+        self.parse_svg_attribute(
+            &parser_context,
+            "marker-start",
+            longhands::marker_start::parse_declared,
+            push,
+        );
+        self.parse_svg_attribute(
+            &parser_context,
+            "marker-mid",
+            longhands::marker_mid::parse_declared,
+            push,
+        );
+        self.parse_svg_attribute(
+            &parser_context,
+            "marker-end",
+            longhands::marker_end::parse_declared,
+            push,
+        );
+
         // Text placement. `text-anchor` decides which part of a run lands on
         // the element's `x`/`y`, and `dominant-baseline` which part lands on
         // its baseline; without them a centred label is drawn left-aligned.
