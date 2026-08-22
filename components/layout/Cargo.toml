@@ -71,6 +71,7 @@ unicode-script = { workspace = true }
 unicode_categories = { workspace = true }
 url = { workspace = true }
 uuid = { workspace = true }
+vello_cpu = { workspace = true }
 web_atoms = { workspace = true }
 webrender_api = { workspace = true }
 

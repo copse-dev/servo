@@ -25,6 +25,14 @@
 use euclid::default::{Size2D, Transform2D};
 use servo_config::pref;
 
+pub(crate) mod geometry;
+pub(crate) mod number;
+pub(crate) mod paint;
+pub(crate) mod render;
+pub(crate) mod resolve;
+pub(crate) mod scene;
+pub(crate) mod transform;
+pub(crate) mod tree;
 pub(crate) mod viewbox;
 
 use viewbox::{MeetOrSlice, PreserveAspectRatio, ViewBox};
