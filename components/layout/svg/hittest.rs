@@ -214,6 +214,61 @@ fn to_kurbo_stroke(stroke: &Stroke) -> KurboStroke {
 
 const STROKE_TOLERANCE: f64 = 0.1;
 
+/// Whether `point` is inside `path`'s fill region, per `fill-rule`.
+///
+/// Backs `SVGGeometryElement.isPointInFill`, which is defined on the
+/// element's own coordinate system, so no transform is involved.
+pub(crate) fn point_in_fill(path: &BezPath, point: Point, rule: FillRule) -> bool {
+    contains_with_rule(path, point, rule)
+}
+
+/// Whether `point` is inside `path`'s stroke region.
+///
+/// Backs `SVGGeometryElement.isPointInStroke`. Dashes are ignored, as in
+/// [`hit_test`]: a dashed stroke is one region, not a row of them.
+pub(crate) fn point_in_stroke(path: &BezPath, point: Point, stroke: &Stroke) -> bool {
+    if stroke.width <= 0. {
+        return false;
+    }
+    kurbo::stroke(
+        path.iter(),
+        &to_kurbo_stroke(stroke),
+        &StrokeOpts::default(),
+        STROKE_TOLERANCE,
+    )
+    .contains(point)
+}
+
+/// The point `distance` along `path`, for `getPointAtLength`.
+///
+/// Distances outside the path clamp to its ends, which is what the spec asks
+/// for. Returns `None` only for a path with no segments at all.
+pub(crate) fn point_at_length(path: &BezPath, distance: f64) -> Option<Point> {
+    use kurbo::ParamCurve as _;
+    use kurbo::ParamCurveArclen as _;
+
+    let segments: Vec<_> = path.segments().collect();
+    let first = segments.first()?;
+    if distance <= 0. {
+        return Some(first.eval(0.));
+    }
+    let mut remaining = distance;
+    for segment in &segments {
+        let length = segment.arclen(ARCLEN_ACCURACY);
+        if remaining <= length {
+            // `inv_arclen` maps a distance along this segment back to its
+            // parameter, which is the whole reason to walk segment by segment
+            // rather than flattening the path.
+            return Some(segment.eval(segment.inv_arclen(remaining, ARCLEN_ACCURACY)));
+        }
+        remaining -= length;
+    }
+    // Past the end: clamp to the final point.
+    segments.last().map(|segment| segment.eval(1.))
+}
+
+const ARCLEN_ACCURACY: f64 = 0.01;
+
 #[cfg(test)]
 mod test {
     use kurbo::{Affine, Point};
@@ -369,6 +424,52 @@ mod test {
         shape.transform = Affine::scale(0.);
         let scene = tree(vec![SVGNode::Shape(shape)]);
         assert_eq!(at(&scene, 0., 0.), None);
+    }
+
+    #[test]
+    fn point_in_fill_and_stroke_are_independent_regions() {
+        use super::{point_in_fill, point_in_stroke};
+
+        let path = geometry::rect(0., 0., 10., 10., None, None).expect("renders");
+        let stroke = Stroke {
+            paint: Paint::Color(RED),
+            width: 4.,
+            ..Default::default()
+        };
+        // The centre is fill, not stroke.
+        assert!(point_in_fill(&path, Point::new(5., 5.), FillRule::NonZero));
+        assert!(!point_in_stroke(&path, Point::new(5., 5.), &stroke));
+        // Just outside the edge is stroke, not fill.
+        assert!(!point_in_fill(&path, Point::new(-1., 5.), FillRule::NonZero));
+        assert!(point_in_stroke(&path, Point::new(-1., 5.), &stroke));
+        // A zero-width stroke has no region.
+        assert!(!point_in_stroke(
+            &path,
+            Point::new(-1., 5.),
+            &Stroke {
+                width: 0.,
+                ..stroke.clone()
+            }
+        ));
+    }
+
+    #[test]
+    fn point_at_length_walks_the_path() {
+        use super::point_at_length;
+
+        // A 100-unit horizontal line.
+        let line = geometry::line(0., 5., 100., 5.);
+        assert_eq!(point_at_length(&line, 0.), Some(Point::new(0., 5.)));
+        assert_eq!(point_at_length(&line, 25.), Some(Point::new(25., 5.)));
+        assert_eq!(point_at_length(&line, 100.), Some(Point::new(100., 5.)));
+        // Out of range clamps to the ends rather than failing.
+        assert_eq!(point_at_length(&line, -10.), Some(Point::new(0., 5.)));
+        assert_eq!(point_at_length(&line, 500.), Some(Point::new(100., 5.)));
+
+        // Across a corner: 10 right then 10 down, so 15 is halfway down.
+        let corner = geometry::polygon(&[(0., 0.), (10., 0.), (10., 10.)], false).expect("renders");
+        let at = point_at_length(&corner, 15.).expect("on the path");
+        assert!((at.x - 10.).abs() < 1e-6 && (at.y - 5.).abs() < 1e-6, "got {at:?}");
     }
 
     #[test]

@@ -207,6 +207,22 @@ pub struct SVGGeometry {
     pub total_length: f32,
 }
 
+/// A point-in-shape question, for `isPointInFill`/`isPointInStroke`.
+#[derive(Clone, Copy, Debug)]
+pub enum SVGPointQuery {
+    InFill { x: f32, y: f32 },
+    InStroke { x: f32, y: f32 },
+    /// `getPointAtLength`.
+    AtLength(f32),
+}
+
+/// What [`SVGPointQuery`] resolved to.
+#[derive(Clone, Copy, Debug)]
+pub enum SVGPointAnswer {
+    Contains(bool),
+    Point { x: f32, y: f32 },
+}
+
 /// The address of a node known to be valid. These are sent from script to layout.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
 pub struct TrustedNodeAddress(pub *const c_void);
@@ -424,6 +440,13 @@ pub trait Layout {
     /// everything below a direct child of the `<svg>` — `svg > *`'s
     /// `display: none` prunes the style traversal there.
     fn query_svg_geometry(&self, node: TrustedNodeAddress) -> Option<SVGGeometry>;
+
+    /// Answers a point query against an SVG shape, in its own user space.
+    fn query_svg_point(
+        &self,
+        node: TrustedNodeAddress,
+        query: SVGPointQuery,
+    ) -> Option<SVGPointAnswer>;
     fn stylist_mut(&mut self) -> &mut Stylist;
 
     /// Set whether the accessibility tree should be constructed for this Layout.

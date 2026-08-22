@@ -3050,6 +3050,18 @@ impl Window {
             .query_svg_geometry(node.to_trusted_node_address())
     }
 
+    /// Answers a point query against an SVG shape, in its own user space.
+    pub(crate) fn svg_point_query(
+        &self,
+        node: &Node,
+        query: layout_api::SVGPointQuery,
+    ) -> Option<layout_api::SVGPointAnswer> {
+        self.layout_reflow(QueryMsg::SVGGeometryQuery);
+        self.layout
+            .borrow()
+            .query_svg_point(node.to_trusted_node_address(), query)
+    }
+
     pub(crate) fn current_css_zoom_query(&self, node: &Node) -> f32 {
         self.layout_reflow(QueryMsg::CurrentCSSZoomQuery);
         self.layout

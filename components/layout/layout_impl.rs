@@ -489,6 +489,22 @@ impl Layout for LayoutThread {
     }
 
     #[servo_tracing::instrument(skip_all)]
+    fn query_svg_point(
+        &self,
+        node: TrustedNodeAddress,
+        query: layout_api::SVGPointQuery,
+    ) -> Option<layout_api::SVGPointAnswer> {
+        with_layout_state(|| {
+            let node = unsafe { ServoLayoutNode::new(&node) };
+            // Safety: a synchronous script query, so no layout workers run.
+            #[expect(unsafe_code)]
+            unsafe {
+                crate::svg::integration::svg_point_query(node, query)
+            }
+        })
+    }
+
+    #[servo_tracing::instrument(skip_all)]
     fn query_element_inner_outer_text(&self, node: layout_api::TrustedNodeAddress) -> String {
         with_layout_state(|| {
             let node = unsafe { ServoLayoutNode::new(&node) };
