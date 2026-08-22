@@ -34,6 +34,7 @@ use crate::dom::node::{Node, NodeTraits};
 use crate::dom::scrolling_box::{ScrollAxisState, ScrollRequirement};
 use crate::dom::svg::svgcircleelement::SVGCircleElement;
 use crate::dom::svg::svgellipseelement::SVGEllipseElement;
+use crate::dom::svg::svgforeignobjectelement::SVGForeignObjectElement;
 use crate::dom::svg::svgimageelement::SVGImageElement;
 use crate::dom::svg::svgpathelement::SVGPathElement;
 use crate::dom::svg::svgrectelement::SVGRectElement;
@@ -462,8 +463,11 @@ impl<'dom> LayoutDom<'dom, SVGElement> {
             self.parse_svg_attribute(&parser_context, "rx", longhands::rx::parse_declared, push);
             self.parse_svg_attribute(&parser_context, "ry", longhands::ry::parse_declared, push);
         }
-        // <image>: https://svgwg.org/svg2-draft/embedded.html#ImageElement
-        if element.downcast::<SVGImageElement>().is_some() {
+        // <image> and <foreignObject> share the same geometry properties:
+        // https://svgwg.org/svg2-draft/embedded.html#ImageElement
+        if element.downcast::<SVGImageElement>().is_some() ||
+            element.downcast::<SVGForeignObjectElement>().is_some()
+        {
             self.parse_svg_attribute(&parser_context, "x", longhands::x::parse_declared, push);
             self.parse_svg_attribute(&parser_context, "y", longhands::y::parse_declared, push);
             self.parse_svg_attribute(
