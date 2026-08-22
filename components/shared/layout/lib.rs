@@ -195,6 +195,18 @@ impl SVGElementData<'_> {
     }
 }
 
+/// An SVG shape's geometry, in the element's own user space — that is, before
+/// its own `transform`, which is what `getBBox` is defined to report.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct SVGGeometry {
+    pub x: f32,
+    pub y: f32,
+    pub width: f32,
+    pub height: f32,
+    /// Total path length in user units, for `getTotalLength`.
+    pub total_length: f32,
+}
+
 /// The address of a node known to be valid. These are sent from script to layout.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
 pub struct TrustedNodeAddress(pub *const c_void);
@@ -405,6 +417,13 @@ pub trait Layout {
     ) -> Option<usize>;
     fn query_elements_from_point(&self, point: LayoutPoint) -> Vec<ElementsFromPointResult>;
     fn query_effective_overflow(&self, node: TrustedNodeAddress) -> Option<AxesOverflow>;
+
+    /// The geometry of an SVG element, in its own user space: its own shape,
+    /// or for a container the union of its children. `None` when nothing in
+    /// the subtree resolves, which with `layout.svg.native.enabled` off is
+    /// everything below a direct child of the `<svg>` — `svg > *`'s
+    /// `display: none` prunes the style traversal there.
+    fn query_svg_geometry(&self, node: TrustedNodeAddress) -> Option<SVGGeometry>;
     fn stylist_mut(&mut self) -> &mut Stylist;
 
     /// Set whether the accessibility tree should be constructed for this Layout.
@@ -540,6 +559,7 @@ pub enum ScrollContainerResponse {
 #[derive(Debug, PartialEq)]
 pub enum QueryMsg {
     BoxArea,
+    SVGGeometryQuery,
     BoxAreas,
     ClientRectQuery,
     CurrentCSSZoomQuery,

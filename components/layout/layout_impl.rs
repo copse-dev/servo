@@ -477,6 +477,18 @@ impl Layout for LayoutThread {
     }
 
     #[servo_tracing::instrument(skip_all)]
+    fn query_svg_geometry(&self, node: TrustedNodeAddress) -> Option<layout_api::SVGGeometry> {
+        with_layout_state(|| {
+            let node = unsafe { ServoLayoutNode::new(&node) };
+            // Safety: a synchronous script query, so no layout workers run.
+            #[expect(unsafe_code)]
+            unsafe {
+                crate::svg::integration::svg_geometry(node)
+            }
+        })
+    }
+
+    #[servo_tracing::instrument(skip_all)]
     fn query_element_inner_outer_text(&self, node: layout_api::TrustedNodeAddress) -> String {
         with_layout_state(|| {
             let node = unsafe { ServoLayoutNode::new(&node) };
@@ -1958,6 +1970,9 @@ impl ReflowPhases {
                 QueryMsg::PaddingQuery |
                 QueryMsg::ResolvedFontStyleQuery |
                 QueryMsg::ScrollParentQuery |
+                // Geometry is resolved from computed style, so styling is the
+                // only phase it needs.
+                QueryMsg::SVGGeometryQuery |
                 QueryMsg::StyleQuery => Self::empty(),
             },
             ReflowGoal::UpdateScrollNode(..) | ReflowGoal::UpdateTheRendering => {

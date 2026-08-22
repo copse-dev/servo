@@ -169,7 +169,7 @@ fn build_node(
 
 /// The element's primary computed style, or `None` if the style system never
 /// gave it one.
-fn primary_style(element: ServoLayoutElement<'_>) -> Option<servo_arc::Arc<ComputedValues>> {
+pub(crate) fn primary_style(element: ServoLayoutElement<'_>) -> Option<servo_arc::Arc<ComputedValues>> {
     element
         .style_data()
         .map(|style_data| style_data.element_data.borrow())

@@ -3041,6 +3041,15 @@ impl Window {
             .query_client_rect(node.to_trusted_node_address())
     }
 
+    /// The geometry of an SVG shape in its own user space, for `getBBox` and
+    /// `getTotalLength`.
+    pub(crate) fn svg_geometry_query(&self, node: &Node) -> Option<layout_api::SVGGeometry> {
+        self.layout_reflow(QueryMsg::SVGGeometryQuery);
+        self.layout
+            .borrow()
+            .query_svg_geometry(node.to_trusted_node_address())
+    }
+
     pub(crate) fn current_css_zoom_query(&self, node: &Node) -> f32 {
         self.layout_reflow(QueryMsg::CurrentCSSZoomQuery);
         self.layout

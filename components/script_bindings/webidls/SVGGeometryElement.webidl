@@ -9,6 +9,6 @@ interface SVGGeometryElement : SVGGraphicsElement {
 
   //boolean isPointInFill(optional DOMPointInit point = {});
   //boolean isPointInStroke(optional DOMPointInit point = {});
-  //float getTotalLength();
+  float getTotalLength();
   //DOMPoint getPointAtLength(float distance);
 };
