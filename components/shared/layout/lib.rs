@@ -13,6 +13,9 @@ mod layout_dom;
 mod layout_element;
 mod layout_node;
 mod pseudo_element_chain;
+pub mod svg_number;
+
+use crate::svg_number::NumberListParser;
 
 use std::any::Any;
 use std::ops::Range;
@@ -58,7 +61,7 @@ use servo_base::id::{BrowsingContextId, PipelineId, WebViewId};
 use servo_url::{ImmutableOrigin, ServoUrl};
 use style::Atom;
 use style::animation::DocumentAnimationSet;
-use style::attr::{AttrValue, parse_integer, parse_unsigned_integer};
+use style::attr::AttrValue;
 use style::context::QuirksMode;
 use style::data::ElementDataWrapper;
 use style::device::Device;
@@ -67,7 +70,6 @@ use style::invalidation::element::restyle_hints::RestyleHint;
 use style::properties::style_structs::Font;
 use style::properties::{ComputedValues, PropertyId};
 use style::selector_parser::{PseudoElement, RestyleDamage, Snapshot};
-use style::str::char_is_whitespace;
 use style::stylesheets::{DocumentStyleSheet, Stylesheet};
 use style::stylist::Stylist;
 #[cfg(debug_assertions)]
@@ -170,23 +172,26 @@ pub struct SVGElementData<'dom> {
 }
 
 impl SVGElementData<'_> {
+    /// The intrinsic aspect ratio contributed by `viewBox`.
+    ///
+    /// <https://svgwg.org/svg2-draft/coords.html#ViewBoxAttribute>
     pub fn ratio_from_view_box(&self) -> Option<f32> {
-        let mut iter = self.view_box?.chars();
-        let _min_x = parse_integer(&mut iter).ok()?;
-        let _min_y = parse_integer(&mut iter).ok()?;
-
-        let width = parse_unsigned_integer(&mut iter).ok()?;
-        if width == 0 {
+        // `viewBox` is a list of four SVG `<number>`s, not integers: this used
+        // to parse with `parse_integer`/`parse_unsigned_integer`, so
+        // `viewBox="0 0 24.5 12.25"` contributed no ratio at all and the
+        // element sized as if it had no `viewBox`. The separators are
+        // comma-wsp too, so `viewBox="0,0,24,24"` failed for the same reason.
+        let mut parser = NumberListParser::new(self.view_box?);
+        let _min_x = parser.next_number()?;
+        let _min_y = parser.next_number()?;
+        let width = parser.next_number()?;
+        let height = parser.next_number()?;
+        if !parser.at_end() {
             return None;
         }
-
-        let height = parse_unsigned_integer(&mut iter).ok()?;
-        if height == 0 {
-            return None;
-        }
-
-        let mut iter = iter.skip_while(|c| char_is_whitespace(*c));
-        iter.next().is_none().then(|| width as f32 / height as f32)
+        // Negative is an error and zero disables rendering; neither yields a
+        // usable ratio.
+        (width > 0. && height > 0.).then(|| width / height)
     }
 }
 

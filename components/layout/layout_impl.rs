@@ -352,7 +352,7 @@ impl Layout for LayoutThread {
                 NodeRenderingType::NotRendered => {
                     #[expect(unsafe_code)]
                     unsafe {
-                        crate::svg::rendering_type_in_native_subtree(node)
+                        crate::svg::integration::rendering_type_in_native_subtree(node)
                     }
                 },
                 rendering_type => rendering_type,

@@ -101,8 +101,13 @@ pub(crate) fn shape(
 ///
 /// A malformed attribute yields the identity rather than dropping the element,
 /// which is what the spec asks for.
-pub(crate) fn transform(element: ServoLayoutElement<'_>, style: &ComputedValues) -> Affine {
-    let computed = &style.get_box().transform;
+pub(crate) fn transform(
+    element: ServoLayoutElement<'_>,
+    style: &ComputedValues,
+    basis: PercentageBasis,
+) -> Affine {
+    let box_style = style.get_box();
+    let computed = &box_style.transform;
     if !computed.0.is_empty() {
         // A transform needing a reference box (percentage translations) or a
         // third dimension has no meaning here, so those fall through to the
@@ -110,7 +115,7 @@ pub(crate) fn transform(element: ServoLayoutElement<'_>, style: &ComputedValues)
         if let Ok((matrix, is_3d)) = computed.to_transform_3d_matrix(None) &&
             !is_3d
         {
-            return Affine::new([
+            let matrix = Affine::new([
                 matrix.m11 as f64,
                 matrix.m12 as f64,
                 matrix.m21 as f64,
@@ -118,8 +123,21 @@ pub(crate) fn transform(element: ServoLayoutElement<'_>, style: &ComputedValues)
                 matrix.m41 as f64,
                 matrix.m42 as f64,
             ]);
+            // Unlike the attribute, the CSS property rotates and scales about
+            // `transform-origin`. Its initial value is 50% 50%, and SVG's
+            // reference box is the nearest viewport (`transform-box:
+            // view-box`, which is already the initial value), so percentages
+            // resolve against the viewBox. Ignoring this is not a subtle
+            // error: an animated `rotate()` swings the element around the
+            // viewport corner and straight off the canvas.
+            let origin = &box_style.transform_origin;
+            let x = resolve(&origin.horizontal, basis.width);
+            let y = resolve(&origin.vertical, basis.height);
+            return Affine::translate((x, y)) * matrix * Affine::translate((-x, -y));
         }
     }
+    // The `transform` attribute is defined about the origin, whatever
+    // `transform-origin` says.
     element
         .attribute_as_str(&ns!(), &local_name!("transform"))
         .and_then(parse_transform_list)

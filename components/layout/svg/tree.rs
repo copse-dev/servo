@@ -102,7 +102,7 @@ fn build_node(
         return None;
     }
 
-    let transform = resolve::transform(element, style);
+    let transform = resolve::transform(element, style, basis);
     let opacity = resolve::opacity(style);
     // A group with zero opacity, and everything under it, is invisible.
     if opacity == 0. {
