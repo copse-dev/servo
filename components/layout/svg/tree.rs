@@ -22,45 +22,24 @@ use script::layout_dom::{ServoLayoutElement, ServoLayoutNode};
 use style::properties::ComputedValues;
 use web_atoms::local_name;
 
-use super::SVGViewport;
 use super::paint::PercentageBasis;
 use super::scene::{SVGGroup, SVGNode, SVGShape, SVGTree};
 use super::resolve;
 
-/// Builds the tree for an `<svg>` element's subtree.
+/// Builds the tree for an `<svg>` element's subtree, in SVG user space.
 ///
-/// `viewport_size` is the element's used content-box size in CSS pixels, so
-/// this runs at fragment construction rather than box construction — the
-/// `viewBox` transform and every percentage length need the used size.
-pub(crate) fn build(
-    svg_root: ServoLayoutNode<'_>,
-    viewport: &SVGViewport,
-    viewport_size: (f64, f64),
-) -> SVGTree {
-    // Inside the viewBox, percentages resolve against the viewBox, not
-    // against the CSS box: that is the whole point of establishing a new
-    // viewport. Without a viewBox, user space is the CSS box.
-    let (user_width, user_height) = match viewport.view_box {
-        Some(view_box) => (view_box.width as f64, view_box.height as f64),
-        None => viewport_size,
-    };
-    let basis = PercentageBasis::for_viewport(user_width, user_height);
-
-    let transform = viewport.transform(euclid::default::Size2D::new(
-        viewport_size.0 as f32,
-        viewport_size.1 as f32,
-    ));
-    let root_transform = Affine::new([
-        transform.m11 as f64,
-        transform.m12 as f64,
-        transform.m21 as f64,
-        transform.m22 as f64,
-        transform.m31 as f64,
-        transform.m32 as f64,
-    ]);
-
+/// The viewport transform is deliberately *not* baked in: it depends on the
+/// element's used content-box size, which is not known at box construction.
+/// [`super::render`] applies it, which also means a resize repaints without
+/// rebuilding the tree.
+///
+/// `user_space_size` is the viewBox's size when there is one — inside a
+/// viewBox, percentages resolve against it, not against the CSS box — and the
+/// element's natural size otherwise.
+pub(crate) fn build(svg_root: ServoLayoutNode<'_>, user_space_size: (f64, f64)) -> SVGTree {
+    let basis = PercentageBasis::for_viewport(user_space_size.0, user_space_size.1);
     let mut root = SVGGroup {
-        transform: root_transform,
+        transform: Affine::IDENTITY,
         opacity: 1.,
         children: Vec::new(),
     };

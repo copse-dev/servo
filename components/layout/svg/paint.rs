@@ -9,7 +9,7 @@
 //! these types, and nothing here knows about stylo.
 
 /// Straight-alpha RGBA in the sRGB space, which is what `vello_cpu` takes.
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
+#[derive(Clone, Copy, Debug, Default, Hash, PartialEq)]
 pub(crate) struct Rgba {
     pub red: u8,
     pub green: u8,
@@ -42,7 +42,7 @@ impl Rgba {
 /// A resolved paint source. Paint servers (gradients, patterns) are not
 /// resolved yet; they arrive as `None` so that a referencing shape does not
 /// silently paint solid black.
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
+#[derive(Clone, Copy, Debug, Default, Hash, PartialEq)]
 pub(crate) enum Paint {
     #[default]
     None,
@@ -59,14 +59,14 @@ impl Paint {
     }
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
+#[derive(Clone, Copy, Debug, Default, Hash, PartialEq)]
 pub(crate) enum FillRule {
     #[default]
     NonZero,
     EvenOdd,
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
+#[derive(Clone, Copy, Debug, Default, Hash, PartialEq)]
 pub(crate) enum LineCap {
     #[default]
     Butt,
@@ -74,7 +74,7 @@ pub(crate) enum LineCap {
     Square,
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
+#[derive(Clone, Copy, Debug, Default, Hash, PartialEq)]
 pub(crate) enum LineJoin {
     #[default]
     Miter,

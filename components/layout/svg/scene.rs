@@ -9,7 +9,9 @@
 //! real pixels without building Servo. [`super::tree`] is the DOM walk that
 //! produces these.
 
-use kurbo::{Affine, BezPath};
+use std::hash::{Hash, Hasher};
+
+use kurbo::{Affine, BezPath, PathEl, Point};
 
 use super::paint::{FillRule, Rgba, Stroke};
 
@@ -55,5 +57,92 @@ impl SVGTree {
             })
         }
         group_is_empty(&self.root)
+    }
+}
+
+
+/// A content hash of the whole scene.
+///
+/// Used to decide whether a re-layout actually changed the pixels, so an
+/// unchanged SVG is not re-rendered and re-uploaded to the compositor on
+/// every reflow. `f64` has no `Hash`, so coordinates are hashed by bit
+/// pattern; that makes `-0.0` and `0.0` hash differently, which costs an
+/// occasional redundant repaint and never a missed one — the safe direction.
+pub(crate) fn content_hash(tree: &SVGTree) -> u64 {
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    hash_group(&tree.root, &mut hasher);
+    hasher.finish()
+}
+
+fn hash_group(group: &SVGGroup, hasher: &mut impl Hasher) {
+    hash_affine(&group.transform, hasher);
+    group.opacity.to_bits().hash(hasher);
+    group.children.len().hash(hasher);
+    for child in &group.children {
+        match child {
+            SVGNode::Group(group) => {
+                0u8.hash(hasher);
+                hash_group(group, hasher);
+            },
+            SVGNode::Shape(shape) => {
+                1u8.hash(hasher);
+                hash_shape(shape, hasher);
+            },
+        }
+    }
+}
+
+fn hash_shape(shape: &SVGShape, hasher: &mut impl Hasher) {
+    hash_path(&shape.path, hasher);
+    hash_affine(&shape.transform, hasher);
+    shape.opacity.to_bits().hash(hasher);
+    match &shape.fill {
+        None => 0u8.hash(hasher),
+        Some((color, rule)) => {
+            1u8.hash(hasher);
+            color.hash(hasher);
+            rule.hash(hasher);
+        },
+    }
+    match &shape.stroke {
+        None => 0u8.hash(hasher),
+        Some(stroke) => {
+            1u8.hash(hasher);
+            stroke.paint.hash(hasher);
+            stroke.width.to_bits().hash(hasher);
+            stroke.line_cap.hash(hasher);
+            stroke.line_join.hash(hasher);
+            stroke.miter_limit.to_bits().hash(hasher);
+            stroke.dash_offset.to_bits().hash(hasher);
+            stroke.dash_array.len().hash(hasher);
+            for dash in &stroke.dash_array {
+                dash.to_bits().hash(hasher);
+            }
+        },
+    }
+}
+
+fn hash_path(path: &BezPath, hasher: &mut impl Hasher) {
+    path.elements().len().hash(hasher);
+    for element in path.elements() {
+        match element {
+            PathEl::MoveTo(a) => (0u8, hash_point(a)).hash(hasher),
+            PathEl::LineTo(a) => (1u8, hash_point(a)).hash(hasher),
+            PathEl::QuadTo(a, b) => (2u8, hash_point(a), hash_point(b)).hash(hasher),
+            PathEl::CurveTo(a, b, c) => {
+                (3u8, hash_point(a), hash_point(b), hash_point(c)).hash(hasher)
+            },
+            PathEl::ClosePath => 4u8.hash(hasher),
+        }
+    }
+}
+
+fn hash_point(point: &Point) -> (u64, u64) {
+    (point.x.to_bits(), point.y.to_bits())
+}
+
+fn hash_affine(transform: &Affine, hasher: &mut impl Hasher) {
+    for coefficient in transform.as_coeffs() {
+        coefficient.to_bits().hash(hasher);
     }
 }

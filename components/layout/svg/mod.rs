@@ -27,6 +27,7 @@ use servo_config::pref;
 
 pub(crate) mod geometry;
 pub(crate) mod hittest;
+pub(crate) mod image;
 pub(crate) mod number;
 pub(crate) mod paint;
 pub(crate) mod render;

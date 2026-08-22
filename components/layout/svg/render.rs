@@ -22,15 +22,17 @@ use super::scene::{SVGGroup, SVGNode, SVGShape, SVGTree};
 
 /// Paints a tree into a new pixmap of `width` x `height` device pixels.
 ///
-/// `device_scale` maps CSS pixels to device pixels; the tree's own coordinates
-/// are in CSS pixels within the viewport, so the whole scene is scaled by it.
-/// The pixmap starts fully transparent — an SVG has no background of its own.
-pub(crate) fn render(tree: &SVGTree, width: u16, height: u16, device_scale: f64) -> Pixmap {
+/// `base` maps the tree's own coordinates — SVG user space — onto device
+/// pixels. It carries both the viewport's `viewBox`/`preserveAspectRatio`
+/// transform, which depends on the element's used size and so is not known
+/// when the tree is built, and the device pixel ratio. The pixmap starts fully
+/// transparent: an SVG has no background of its own.
+pub(crate) fn render(tree: &SVGTree, width: u16, height: u16, base: Affine) -> Pixmap {
     let mut context = RenderContext::new(width, height);
     let mut resources = Resources::new();
     let mut pixmap = Pixmap::new(width, height);
 
-    paint_group(&mut context, &tree.root, Affine::scale(device_scale));
+    paint_group(&mut context, &tree.root, base);
 
     context.flush();
     context.render_to_pixmap(&mut resources, &mut pixmap);
@@ -188,13 +190,13 @@ mod test {
 
     #[test]
     fn an_empty_tree_paints_nothing() {
-        let pixmap = render(&tree(vec![]), 8, 8, 1.);
+        let pixmap = render(&tree(vec![]), 8, 8, Affine::IDENTITY);
         assert!(pixmap.data().iter().all(|pixel| pixel.a == 0));
     }
 
     #[test]
     fn a_filled_rect_lands_where_it_should() {
-        let pixmap = render(&tree(vec![filled_rect(2., 2., 4., 4., RED)]), 8, 8, 1.);
+        let pixmap = render(&tree(vec![filled_rect(2., 2., 4., 4., RED)]), 8, 8, Affine::IDENTITY);
         // Inside the rect.
         assert_eq!(pixel(&pixmap, 3, 3), (255, 0, 0, 255));
         assert_eq!(pixel(&pixmap, 5, 5), (255, 0, 0, 255));
@@ -209,7 +211,7 @@ mod test {
     fn the_device_scale_scales_the_scene() {
         // The same 2x2 rect at 2x covers 4x4 device pixels.
         let scene = tree(vec![filled_rect(0., 0., 2., 2., RED)]);
-        let pixmap = render(&scene, 8, 8, 2.);
+        let pixmap = render(&scene, 8, 8, Affine::scale(2.));
         assert_eq!(pixel(&pixmap, 3, 3), (255, 0, 0, 255));
         assert_eq!(pixel(&pixmap, 4, 4).3, 0);
     }
@@ -223,7 +225,7 @@ mod test {
             ]),
             8,
             8,
-            1.,
+            Affine::IDENTITY,
         );
         assert_eq!(pixel(&pixmap, 1, 1), (0, 0, 255, 255));
         assert_eq!(pixel(&pixmap, 6, 6), (255, 0, 0, 255));
@@ -243,7 +245,7 @@ mod test {
                 children: vec![SVGNode::Shape(shape)],
             },
         };
-        let pixmap = render(&scene, 8, 8, 1.);
+        let pixmap = render(&scene, 8, 8, Affine::IDENTITY);
         // Translated 2 right by the shape and 4 down by the group.
         assert_eq!(pixel(&pixmap, 3, 5), (255, 0, 0, 255));
         assert_eq!(pixel(&pixmap, 1, 1).3, 0);
@@ -264,7 +266,7 @@ mod test {
                 ],
             },
         };
-        let pixmap = render(&scene, 8, 8, 1.);
+        let pixmap = render(&scene, 8, 8, Affine::IDENTITY);
         let (red, green, blue, alpha) = pixel(&pixmap, 4, 4);
         assert_eq!(alpha, 128);
         assert_eq!((red, green), (0, 0));
@@ -284,7 +286,7 @@ mod test {
                 ..Default::default()
             }),
         })]);
-        let pixmap = render(&scene, 8, 8, 1.);
+        let pixmap = render(&scene, 8, 8, Affine::IDENTITY);
         // A width-2 stroke straddles the edge, so it covers one pixel either
         // side of x=2: the interior centre stays empty.
         assert_eq!(pixel(&pixmap, 1, 4), (0, 0, 255, 255));
@@ -310,7 +312,7 @@ mod test {
                 })]),
                 8,
                 8,
-                1.,
+                Affine::IDENTITY,
             )
         };
         assert_eq!(pixel(&with_rule(FillRule::NonZero), 4, 4).3, 255);
@@ -333,7 +335,7 @@ mod test {
                 ..Default::default()
             }),
         })]);
-        let pixmap = render(&scene, 16, 8, 1.);
+        let pixmap = render(&scene, 16, 8, Affine::IDENTITY);
         // On for [0,4), off for [4,8), on again for [8,12).
         assert_eq!(pixel(&pixmap, 1, 4).3, 255);
         assert_eq!(pixel(&pixmap, 5, 4).3, 0);
